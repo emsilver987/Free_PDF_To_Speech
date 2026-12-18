@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# PDF-to-Speech Enhanced Setup Script
+# Document-to-Speech Setup Script
 # This script sets up the environment and optionally starts the application
 
 set -e
@@ -41,9 +41,23 @@ fi
 echo -e "${BLUE}🔄 Activating virtual environment...${NC}"
 source venv/bin/activate
 
-# Install/upgrade dependencies
+# Install/upgrade dependencies (dev file includes runtime deps + test tools)
 echo -e "${BLUE}📚 Installing Python dependencies...${NC}"
-pip install -q -r requirements.txt
+pip install -q -r requirements-dev.txt
+
+# Frontend test tools (Jest) - needs Node.js
+if command -v npm >/dev/null 2>&1; then
+    echo -e "${BLUE}📚 Installing frontend test dependencies...${NC}"
+    npm install --no-audit --no-fund --silent
+else
+    echo -e "${YELLOW}⚠️  npm${NC} not found - install Node.js to run frontend tests (required by the pre-commit hook)"
+fi
+
+# Enable the tracked pre-commit hook (tests + coverage must pass to commit)
+if [ -d .git ]; then
+    git config core.hooksPath .githooks
+    echo -e "${GREEN}✅ Pre-commit hook${NC} enabled (tests + coverage run on every commit)"
+fi
 
 # Create runtime directories
 echo -e "${BLUE}📁 Creating runtime directories...${NC}"

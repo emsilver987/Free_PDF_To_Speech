@@ -83,21 +83,21 @@ new terminal** before running the backend or installing packages. Your prompt wi
 ```bash
 python3 -m venv venv          # first time only
 source venv/bin/activate
-pip install -r requirements.txt   # first time, or after requirements.txt changes
+pip install -r requirements-dev.txt   # first time, or after requirements change
 ```
 
 **Windows — Command Prompt:**
 ```bat
 python -m venv venv
 venv\Scripts\activate.bat
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 **Windows — PowerShell:**
 ```powershell
 python -m venv venv
 venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 If PowerShell says running scripts is disabled, allow local scripts for your user once,
 then activate again:
@@ -113,7 +113,7 @@ move `pip`, `flask`, and `activate` stop working (errors like
 without deleting anything:
 ```bash
 python3 -m venv venv                                   # rewrites activate scripts
-venv/bin/python -m pip install --force-reinstall pip -r requirements.txt
+venv/bin/python -m pip install --force-reinstall pip -r requirements-dev.txt
 ```
 (On Windows use `python` and `venv\Scripts\python`.)
 
@@ -214,6 +214,45 @@ curl http://localhost:5000/api/jobs/{job_id}
 
 ---
 
+## 🧪 Testing
+
+| Suite | Location | Tool | Minimum coverage | Config |
+|-------|----------|------|------------------|--------|
+| Backend | `tests/` | [pytest](https://docs.pytest.org/) + [pytest-cov](https://pytest-cov.readthedocs.io/) | 80% (lines + branches of `backend/`) | `pyproject.toml` |
+| Frontend | `frontend-tests/` | [Jest](https://jestjs.io/) + jsdom | 60% (statements, branches, functions, lines of `frontend/`) | `package.json` |
+
+**Backend** (virtual environment active):
+```bash
+pip install -r requirements-dev.txt   # once (SETUP.sh does this)
+pytest                                # all tests + coverage report
+pytest --cov-report=html              # browsable report in htmlcov/index.html
+```
+
+**Frontend** (requires [Node.js](https://nodejs.org/)):
+```bash
+npm install                           # once (SETUP.sh does this)
+npm test                              # all tests + coverage; HTML report in coverage-frontend/
+```
+
+Neither suite needs network, ffmpeg, or Tesseract: speech synthesis, OCR, and (for the
+frontend) the backend API are mocked. The frontend tests load the real `index.html`
+and drive it like a user would: adding/removing files, converting, reading job status.
+
+### Pre-commit hook
+
+A tracked hook in `.githooks/pre-commit` runs **both** suites before every commit,
+prints how long each took (plus the slowest backend tests), and blocks the commit if
+any test fails or either suite is under its coverage threshold. `SETUP.sh`
+enables it; to enable it manually (once per clone):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+In an emergency you can skip it with `git commit --no-verify`.
+
+---
+
 ## 📁 Project Structure
 
 ```
@@ -229,13 +268,20 @@ curl http://localhost:5000/api/jobs/{job_id}
 │   └── tasks/
 │       └── job_queue.py            # Async job processing
 ├── frontend/
-│   └── index.html                  # Modern web UI (no build required)
+│   ├── index.html                  # Modern web UI (no build required)
+│   └── app.js                      # UI behaviour
+├── frontend-tests/                  # Jest suite (run: npm test)
 ├── examples/                        # Integration examples & scripts
 ├── legacy/                          # Original simple scripts
 ├── uploads/                         # Temporary uploads
 ├── outputs/                         # Generated audio files
 ├── jobs/                            # Job metadata & history
+├── tests/                           # pytest suite (run: pytest)
+├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
 ├── requirements.txt                # Python dependencies
+├── requirements-dev.txt            # + pytest, pytest-cov
+├── pyproject.toml                  # pytest & coverage config (80% minimum)
+├── package.json                    # Jest config (60% minimum)
 ├── SETUP.sh                        # Quick setup script
 ├── API.md                          # REST API documentation
 └── README.md                       # This file

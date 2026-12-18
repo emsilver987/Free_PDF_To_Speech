@@ -1,6 +1,7 @@
 """Async job queue for batch conversions"""
 
 import json
+import os
 from pathlib import Path
 from datetime import datetime
 import threading
@@ -29,10 +30,16 @@ class JobQueue:
         self.worker_thread.start()
     
     def save_job(self, job_data):
-        """Persist job metadata so it can be looked up by status/download endpoints"""
+        """Persist job metadata so it can be looked up by status/download endpoints.
+
+        Written to a temp file and renamed into place: os.replace is atomic, so a
+        concurrent status poll never sees a half-written (or truncated, empty) file.
+        """
         job_file = self.jobs_dir / f"{job_data['job_id']}.json"
-        with open(job_file, "w") as f:
+        tmp_file = job_file.with_name(f".{job_file.name}.{threading.get_ident()}.tmp")
+        with open(tmp_file, "w") as f:
             json.dump(job_data, f, indent=2)
+        os.replace(tmp_file, job_file)
     
     def enqueue(self, job_data):
         """Add job to queue"""

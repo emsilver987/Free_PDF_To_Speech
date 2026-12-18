@@ -1,0 +1,66 @@
+#!/bin/sh
+# Pre-commit hook: run backend and frontend test suites and block the commit if
+# any test fails or coverage drops below its threshold:
+#   backend  (pytest + pytest-cov): 80%  - fail_under in pyproject.toml
+#   frontend (jest):                60%  - coverageThreshold in package.json
+# Reports how long each suite took (and the slowest backend tests).
+#
+# Enable once per clone (SETUP.sh does this for you):
+#   git config core.hooksPath .githooks
+# Bypass in an emergency:
+#   git commit --no-verify
+
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+# --- locate tools -------------------------------------------------------------
+if [ -x venv/bin/python ]; then
+    PY=venv/bin/python                # Linux / macOS
+elif [ -x venv/Scripts/python.exe ]; then
+    PY=venv/Scripts/python.exe        # Windows (Git Bash)
+else
+    echo "pre-commit: no virtual environment found at ./venv" >&2
+    echo "  Create it and run: pip install -r requirements-dev.txt" >&2
+    exit 1
+fi
+if ! "$PY" -c "import pytest, pytest_cov" 2>/dev/null; then
+    echo "pre-commit: pytest/pytest-cov missing. Run: $PY -m pip install -r requirements-dev.txt" >&2
+    exit 1
+fi
+if ! command -v npx >/dev/null 2>&1 || [ ! -d node_modules/jest ]; then
+    echo "pre-commit: Node.js/Jest missing. Install Node.js, then run: npm install" >&2
+    exit 1
+fi
+
+# Millisecond clock that works on Linux, macOS and Windows (GNU date %N isn't portable)
+now_ms() { "$PY" -c "import time; print(int(time.time() * 1000))"; }
+fmt_secs() { "$PY" -c "print(f'{$1 / 1000:.2f}s')"; }
+
+# --- backend ------------------------------------------------------------------
+echo "==> Backend tests (pytest, coverage >= 80%)"
+start=$(now_ms)
+"$PY" -m pytest -q --durations=5
+backend_status=$?
+backend_ms=$(( $(now_ms) - start ))
+
+# --- frontend -----------------------------------------------------------------
+echo ""
+echo "==> Frontend tests (jest, coverage >= 60%)"
+start=$(now_ms)
+npx --no-install jest --verbose
+frontend_status=$?
+frontend_ms=$(( $(now_ms) - start ))
+
+# --- summary ------------------------------------------------------------------
+result() { [ "$1" -eq 0 ] && echo "PASS" || echo "FAIL"; }
+echo ""
+echo "================ pre-commit test latency ================"
+printf "  %-34s %-5s %8s\n" "Backend  (pytest, cov >= 80%)" "$(result $backend_status)" "$(fmt_secs $backend_ms)"
+printf "  %-34s %-5s %8s\n" "Frontend (jest,   cov >= 60%)" "$(result $frontend_status)" "$(fmt_secs $frontend_ms)"
+printf "  %-34s %-5s %8s\n" "Total" "" "$(fmt_secs $((backend_ms + frontend_ms)))"
+echo "========================================================="
+
+if [ $backend_status -ne 0 ] || [ $frontend_status -ne 0 ]; then
+    echo "pre-commit: commit blocked - tests failed or coverage is below a threshold." >&2
+    exit 1
+fi
+echo "pre-commit: all checks passed."
