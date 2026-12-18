@@ -69,17 +69,36 @@ detect_os() {
 }
 
 # Ubuntu keeps ffmpeg and tesseract in the "universe" repository, which some
-# installs have disabled ("Package 'ffmpeg' has no installation candidate")
+# installs have disabled ("Package 'ffmpeg' has no installation candidate").
+UNIVERSE_FILE="/etc/apt/sources.list.d/ubuntu-universe.sources"
+
+apt_can_see_tools() {
+    ! apt-cache policy ffmpeg 2>/dev/null | grep -q "Candidate: (none)" \
+        && apt-cache policy ffmpeg 2>/dev/null | grep -q "Candidate:" \
+        && apt-cache show tesseract-ocr >/dev/null 2>&1
+}
+
 ensure_ubuntu_universe() {
     [ "$OS_ID" = "ubuntu" ] || return 0
-    if apt-cache policy ffmpeg 2>/dev/null | grep -q "Candidate: (none)" \
-            || ! apt-cache show tesseract-ocr >/dev/null 2>&1; then
-        echo -e "${YELLOW}ℹ️  ffmpeg and tesseract are in Ubuntu's 'universe' repository, which is disabled"
-        echo -e "   on this system. Enabling it (standard Ubuntu repository, run with sudo)...${NC}"
-        if ! command -v add-apt-repository >/dev/null 2>&1; then
-            $SUDO apt-get install -y software-properties-common
+    apt_can_see_tools && return 0
+
+    echo -e "${YELLOW}ℹ️  ffmpeg and tesseract are in Ubuntu's 'universe' repository, which is disabled"
+    echo -e "   on this system. Enabling it (official Ubuntu repository; uses sudo)...${NC}"
+    local deb822="/etc/apt/sources.list.d/ubuntu.sources"
+    if [ -f "$deb822" ]; then
+        # Ubuntu 24.04+ (deb822 format). add-apt-repository can't enable components
+        # here (it only edits /etc/apt/sources.list), so add a separate, additive
+        # file instead of rewriting ubuntu.sources. Delete it to undo.
+        local content
+        content=$(python3 "$SCRIPT_DIR/scripts/universe_sources.py" "$deb822")
+        if [ -n "$content" ]; then
+            printf '%s\n' "$content" | $SUDO tee "$UNIVERSE_FILE" >/dev/null
+            echo -e "   Added ${UNIVERSE_FILE}"
         fi
-        $SUDO add-apt-repository -y universe
+    else
+        # Older releases with a one-line sources.list: add-apt-repository works here
+        command -v add-apt-repository >/dev/null 2>&1 || $SUDO apt-get install -y software-properties-common
+        $SUDO add-apt-repository -y -n universe
     fi
 }
 
@@ -98,6 +117,11 @@ install_system_tools() {
             ensure_ubuntu_universe
             # A broken third-party repo can make "update" fail; don't let that block the install
             $SUDO apt-get update || echo -e "${YELLOW}⚠️  'apt-get update' reported errors (often a third-party repository); continuing${NC}"
+            if ! apt_can_see_tools; then
+                echo -e "${RED}❌ apt still can't find ffmpeg/tesseract after enabling 'universe'.${NC}"
+                echo "   Check: apt-cache policy ffmpeg   and the files in /etc/apt/sources.list.d/"
+                return 1
+            fi
             $SUDO apt-get install -y ffmpeg tesseract-ocr tesseract-ocr-eng ;;
         dnf)
             # Fedora ships ffmpeg-free by default; full ffmpeg needs RPM Fusion

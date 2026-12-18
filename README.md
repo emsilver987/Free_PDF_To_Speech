@@ -76,6 +76,10 @@ The setup script will:
 
 If `./start.sh` ever finds ffmpeg or tesseract missing, it offers to run `SETUP.sh` for you.
 
+> **Ubuntu note:** ffmpeg and tesseract live in Ubuntu's `universe` repository. If it's
+> disabled, `SETUP.sh` enables it by adding `/etc/apt/sources.list.d/ubuntu-universe.sources`
+> (your existing `ubuntu.sources` is left untouched; delete the new file to undo).
+
 ### 🐍 Virtual Environment
 
 All Python dependencies live in a virtual environment in `venv/`. **Activate it in every
