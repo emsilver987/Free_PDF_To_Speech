@@ -245,3 +245,28 @@ def test_download_unexpected_error(client, monkeypatch):
 
     monkeypatch.setattr(app_module.job_queue, "output_path", boom)
     assert client.get("/api/download/broken").status_code == 500
+
+
+# --- code review regressions ----------------------------------------------------
+
+def test_too_large_upload_returns_json_error(client, monkeypatch):
+    monkeypatch.setitem(app_module.app.config, "MAX_CONTENT_LENGTH", 100)
+    r = upload(client, "big.txt", b"x" * 1000)
+    assert r.status_code == 413
+    assert r.is_json and "too large" in r.json["error"]
+
+
+def test_debug_mode_does_not_start_a_second_job_worker(monkeypatch):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "run_entry", Path(__file__).resolve().parent.parent / "run.py")
+    run_entry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_entry)
+    captured = {}
+    monkeypatch.setattr(run_entry.app, "run", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr("sys.argv", ["run.py", "--debug", "--port", "5999"])
+    run_entry.main()
+    assert captured["debug"] is True
+    assert captured["use_reloader"] is False
+    assert captured["port"] == 5999

@@ -44,6 +44,12 @@ UNSUPPORTED_TYPE_MESSAGE = (
 FRONTEND_PORT = int(os.environ.get("FRONTEND_PORT", 8080))
 
 
+@app.errorhandler(413)
+def file_too_large(error):
+    limit_mb = MAX_FILE_SIZE // (1024 * 1024)
+    return jsonify({"error": f"File is too large - the limit is {limit_mb} MB per upload."}), 413
+
+
 @app.route("/", methods=["GET"])
 def index():
     """The API root: report health and point people to the web UI.

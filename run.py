@@ -35,7 +35,10 @@ def main():
     print("   The web UI is served separately (./start.sh starts both).")
     print()
     
-    app.run(debug=args.debug, host=args.host, port=args.port)
+    # use_reloader=False: the reloader imports app.py in a second process, and each
+    # import starts a job worker that resumes the same unfinished jobs (duplicate work,
+    # racing writes). --debug still enables the interactive debugger.
+    app.run(debug=args.debug, use_reloader=False, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

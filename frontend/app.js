@@ -23,6 +23,7 @@ function escapeHtml(value) {
 let selectedFiles = [];
 const JOBS_POLL_MS = 2000;
 let jobsPollTimer = null;
+let jobsRefreshId = 0;  // overlapping refreshes: only the newest one keeps polling
 
 // Elements
 const dropZone = document.getElementById("dropZone");
@@ -263,7 +264,15 @@ async function convertFiles() {
 
         console.log(`Response status: ${response.status}`);
 
-        const data = await response.json();
+        // Error pages (e.g. from a proxy) may not be JSON; that's not a connection failure
+        let data;
+        try {
+            data = await response.json();
+        } catch (parseError) {
+            data = { error: response.status === 413
+                ? "File is too large to upload."
+                : `Server error (HTTP ${response.status})` };
+        }
         console.log("Response:", data);
 
         if (response.ok || response.status === 202) {
@@ -364,11 +373,14 @@ function stopJobsPolling() {
 // refreshing while any are still queued or running and the Jobs tab is open
 async function refreshJobs() {
     stopJobsPolling();
+    const refreshId = ++jobsRefreshId;
     let jobs;
     try {
         const response = await fetch(`${API_BASE}/jobs`);
         jobs = (await response.json()).jobs || [];
+        if (refreshId !== jobsRefreshId) return;  // a newer refresh superseded this one
     } catch (e) {
+        if (refreshId !== jobsRefreshId) return;
         console.error("Failed to load jobs:", e);
         jobsList.innerHTML = '<p style="color: #999; text-align: center;">Couldn\'t load jobs - is the API running?</p>';
         return;

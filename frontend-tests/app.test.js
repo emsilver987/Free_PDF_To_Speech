@@ -414,6 +414,25 @@ describe("converting", () => {
         expect($("#convertBtn").disabled).toBe(false);
     });
 
+    test("a non-JSON error (e.g. upload too large) isn't reported as a connection problem", async () => {
+        routes[`${API}/convert`] = () => Promise.resolve({
+            ok: false, status: 413, json: () => Promise.reject(new SyntaxError("Unexpected token <")),
+        });
+        app.handleFiles([file("huge.pdf")]);
+        await app.convertFiles();
+        expect($("#alert").textContent).toBe("File is too large to upload.");
+        expect($("#convertBtn").disabled).toBe(false);
+    });
+
+    test("other non-JSON errors show the HTTP status", async () => {
+        routes[`${API}/convert`] = () => Promise.resolve({
+            ok: false, status: 502, json: () => Promise.reject(new SyntaxError("bad")),
+        });
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").textContent).toBe("Server error (HTTP 502)");
+    });
+
     test("does nothing with no files selected", async () => {
         await app.convertFiles();
         expect(fetch).not.toHaveBeenCalled();
@@ -491,6 +510,30 @@ describe("jobs tab", () => {
         expect(app.getState().polling).toBe(true);
         $('[data-tab="convert"]').click();
         expect(app.getState().polling).toBe(false);
+    });
+
+    test("overlapping refreshes don't start a second polling loop", async () => {
+        routes[`${API}/jobs`] = () => jsonResponse({ jobs: [JOBS[0]] });
+        $('[data-tab="jobs"]').click();   // e.g. convert switches tab...
+        $('[data-tab="jobs"]').click();   // ...while the user also clicks it
+        await flush();
+
+        const jobsCalls = () => fetch.mock.calls.filter(([u]) => u === `${API}/jobs`).length;
+        const before = jobsCalls();
+        jest.advanceTimersByTime(app.JOBS_POLL_MS);
+        await flush();
+        expect(jobsCalls() - before).toBe(1);  // one poll per interval, not two
+    });
+
+    test("a superseded refresh that fails doesn't overwrite the newer list", async () => {
+        let rejectFirst;
+        routes[`${API}/jobs`] = () => new Promise((_, reject) => { rejectFirst = reject; });
+        const first = app.refreshJobs();
+        routes[`${API}/jobs`] = () => jsonResponse({ jobs: [JOBS[1]] });
+        await app.refreshJobs();
+        rejectFirst(new Error("slow and failed"));
+        await first;
+        expect($(".job-name").textContent).toBe("report.pdf");
     });
 
     test("download button fetches the audio", async () => {

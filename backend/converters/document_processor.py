@@ -30,8 +30,9 @@ SUPPORTED_EXTENSIONS = (
 )
 
 # Elements that never contain prose worth reading aloud
+# (<form> is NOT dropped: many pages, e.g. ASP.NET WebForms, wrap their whole body in one)
 _HTML_DROP_ALWAYS = ["script", "style", "noscript", "template", "svg", "canvas",
-                     "iframe", "object", "embed", "form", "button", "pre", "nav", "aside"]
+                     "iframe", "object", "embed", "button", "select", "pre", "nav", "aside"]
 # Site chrome — dropped unless it sits inside the article itself (e.g. an article's title header)
 _HTML_DROP_OUTSIDE_ARTICLE = ["header", "footer"]
 _HTML_BLOCK_TAGS = ["p", "div", "section", "article", "main", "header", "footer", "li",
@@ -134,8 +135,18 @@ class DocumentProcessor:
             if tag == "p":
                 parts.append(Paragraph(child, document).text)
             elif tag == "tbl":
+                # Merged cells come back once per grid column (and row) they span;
+                # read each underlying cell only once. The set holds the XML elements
+                # themselves (not id()s, which Python can reuse once a proxy is freed).
+                seen = set()
                 for row in Table(child, document).rows:
-                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    cells = []
+                    for cell in row.cells:
+                        if cell._tc in seen:
+                            continue
+                        seen.add(cell._tc)
+                        if cell.text.strip():
+                            cells.append(cell.text.strip())
                     if cells:
                         parts.append(", ".join(cells))
         return "\n".join(parts)
@@ -186,6 +197,16 @@ def html_to_text(html):
     for tag in soup.find_all(_HTML_BLOCK_TAGS):
         tag.insert_before("\n")
         tag.append("\n")
+    # Table cells are inline; separate them so "Name" + "Age" isn't read as "NameAge".
+    # First drop whitespace-only text between cells (Markdown emits newlines there).
+    from bs4 import NavigableString
+    for row in soup.find_all("tr"):
+        for child in list(row.children):
+            if isinstance(child, NavigableString) and not child.strip():
+                child.extract()
+    for cell in soup.find_all(["td", "th"]):
+        if cell.find_previous_sibling(["td", "th"]):
+            cell.insert_before(", ")
 
     root = soup.body or soup
     return root.get_text()

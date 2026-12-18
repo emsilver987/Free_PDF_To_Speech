@@ -191,3 +191,42 @@ def test_common_image_formats_route_to_ocr(dp, tmp_path, monkeypatch, ext):
     monkeypatch.setattr(dp_module.shutil, "which", lambda name: "/usr/bin/tesseract")
     monkeypatch.setattr(pytesseract, "image_to_string", lambda image, lang: "Scanned words")
     assert dp.extract_text(Path(path)) == "Scanned words"
+
+
+# --- code review regressions ----------------------------------------------------
+
+def test_html_table_cells_are_separated():
+    html = "<table><tr><th>Name</th><th>Age</th></tr><tr><td>Ann</td><td>34</td></tr></table>"
+    lines = [l for l in html_to_text(html).splitlines() if l.strip()]
+    assert lines == ["Name, Age", "Ann, 34"]
+
+
+def test_markdown_table_cells_are_separated(dp, tmp_path):
+    path = tmp_path / "t.md"
+    path.write_text("| Name | Age |\n|------|-----|\n| Ann | 34 |\n")
+    text = dp.extract_text(path)
+    assert "Name, Age" in text and "Ann, 34" in text
+    assert "NameAge" not in text
+
+
+def test_page_wrapped_in_a_form_keeps_its_content():
+    # ASP.NET WebForms and many CMS pages wrap the whole body in a <form>
+    html = """<body><form id="form1" method="post"><h1>Title</h1><p>Body text.</p>
+              <select><option>Choose</option></select><button>Submit</button></form></body>"""
+    text = html_to_text(html)
+    assert "Title" in text and "Body text." in text
+    assert "Choose" not in text and "Submit" not in text
+
+
+def test_docx_merged_cells_are_read_once(dp, tmp_path):
+    import docx
+
+    doc = docx.Document()
+    table = doc.add_table(rows=3, cols=3)
+    table.cell(0, 0).merge(table.cell(0, 2)).text = "Quarterly results"   # across 3 columns
+    table.cell(1, 0).merge(table.cell(2, 0)).text = "Q1"                  # down 2 rows
+    table.cell(1, 1).text, table.cell(1, 2).text = "10", "20"
+    table.cell(2, 1).text, table.cell(2, 2).text = "30", "40"
+    path = tmp_path / "merged.docx"
+    doc.save(path)
+    assert dp.extract_text(path) == "Quarterly results\nQ1, 10, 20\n30, 40"

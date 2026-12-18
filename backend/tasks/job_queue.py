@@ -25,7 +25,7 @@ import sys
 # Add backend directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from converters.pipeline import STAGE_SYNTHESIZING, convert_document
+from converters.pipeline import STAGE_FINISHING, STAGE_SYNTHESIZING, convert_document
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +153,13 @@ class JobQueue:
     def chars_per_second(self, engine):
         """Synthesis speed for an engine: median of recent finished jobs, else a default"""
         rates = []
-        job_files = sorted(self.jobs_dir.glob(f"*/{JOB_FILE}"), key=os.path.getmtime, reverse=True)
+        def mtime(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:  # folder deleted since the glob
+                return 0
+
+        job_files = sorted(self.jobs_dir.glob(f"*/{JOB_FILE}"), key=mtime, reverse=True)
         for job_file in job_files[:200]:
             try:
                 job = json.loads(job_file.read_text())
@@ -189,6 +195,8 @@ class JobQueue:
 
         def on_progress(stage, text_chars=None):
             updates = {"stage": stage}
+            if stage == STAGE_FINISHING:
+                timings["synthesis_finished"] = _now()
             if stage == STAGE_SYNTHESIZING:
                 timings["synthesis_started"] = _now()
                 elapsed = (timings["synthesis_started"] - started_at).total_seconds()
@@ -228,9 +236,11 @@ class JobQueue:
             "output_file": final_path.name,
         }
         if "synthesis_started" in timings:
-            # Feeds chars_per_second() so later estimates match this machine
+            # Feeds chars_per_second() so later estimates match this machine. Only the
+            # synthesis itself: post-processing is covered by FIXED_OVERHEAD_SECONDS.
+            synthesis_end = timings.get("synthesis_finished", finished)
             updates["synthesis_seconds"] = max(
-                0.01, round((finished - timings["synthesis_started"]).total_seconds(), 2))
+                0.01, round((synthesis_end - timings["synthesis_started"]).total_seconds(), 2))
         self.update_job(job_id, updates)
         logger.info(f"Job completed: {job_id} -> {final_path}")
         return final_path

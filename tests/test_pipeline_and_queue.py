@@ -261,3 +261,41 @@ def test_job_json_is_valid_after_concurrent_updates(tmp_path):
         q.update_job("c", {"n": n})
         json.loads((tmp_path / "jobs" / "c" / "job.json").read_text())
     assert not list((tmp_path / "jobs" / "c").glob(".*.tmp"))
+
+
+# --- code review regressions ----------------------------------------------------
+
+def test_estimate_survives_a_job_folder_deleted_mid_scan(tmp_path, monkeypatch):
+    q = JobQueue(tmp_path / "jobs", resume=False)
+    q.save_job({"job_id": "keep", "status": "completed", "engine": "gtts",
+                "text_chars": 1000, "synthesis_seconds": 10})
+    q.save_job({"job_id": "gone", "status": "completed", "engine": "gtts"})
+    real_getmtime = jq_module.os.path.getmtime
+
+    def flaky_getmtime(path):
+        if "gone" in str(path):
+            raise FileNotFoundError(path)
+        return real_getmtime(path)
+
+    monkeypatch.setattr(jq_module.os.path, "getmtime", flaky_getmtime)
+    assert q.chars_per_second("gtts") == 100
+
+
+def test_learned_speed_excludes_audio_finishing_time(tmp_path, monkeypatch):
+    def slow_finish(file_path, engine, voice, speed, output_dir, on_progress):
+        on_progress("extracting")
+        on_progress("synthesizing", text_chars=100)
+        time.sleep(0.05)                 # synthesis
+        on_progress("finishing_audio")
+        time.sleep(0.3)                  # slow post-processing (e.g. ffmpeg speed change)
+        out = Path(output_dir) / "speech.mp3"
+        out.write_bytes(b"a")
+        return str(out)
+
+    monkeypatch.setattr(jq_module, "convert_document", slow_finish)
+    q = JobQueue(tmp_path / "jobs", resume=False)
+    make_job(q, "j")
+    q.run_job("j")
+    job = q.get_job("j")
+    assert job["synthesis_seconds"] < 0.25      # finishing time not counted
+    assert job["duration_seconds"] >= 0.3
