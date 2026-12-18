@@ -1,20 +1,21 @@
-# PDF to Speech Converter
+# Document to Speech Converter
 
-Convert PDFs to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, batch processing, and async job management.
+Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, and images to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, batch processing, and async job management.
 
 ## ✨ Features
 
 ### 🖥️ Modern Web UI
-- Drag-and-drop PDF upload
+- Drag-and-drop upload for documents, ebooks, web pages, and images
 - Real-time TTS engine & voice selection
 - Speed control (0.5x - 2.0x)
 - Batch file processing
-- Live job status tracking
+- Live job status with progress bar and estimated time remaining
+- Jobs (and their audio) persist between sessions
 - One-click audio download
 
 ### 🔌 REST API
 - Single & batch file conversion endpoints
-- Async job queue for large PDFs
+- Async job queue for large documents; unfinished jobs resume after a restart
 - Voice listing by engine
 - Job status polling
 - Direct audio file downloads
@@ -25,11 +26,15 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 - **System TTS** - Offline, fast, Windows/macOS/Linux compatible
 - **Pluggable architecture** - Ready for ElevenLabs, Coqui, etc.
 
-### 📄 PDF Processing
-- Text extraction with PyMuPDF
-- OCR fallback for scanned documents (Tesseract)
-- Page-by-page extraction
-- Metadata extraction (title, author, page count)
+### 📄 Supported File Types
+
+| Type | Extensions | How text is extracted |
+|------|-----------|-----------------------|
+| PDF & ebooks | `.pdf` `.epub` `.mobi` `.fb2` `.xps` | PyMuPDF, with OCR fallback for scanned/image-only pages |
+| Word & office | `.docx` `.odt` `.rtf` | python-docx / odfpy / striprtf (tables read in place) |
+| Web & Markdown | `.html` `.htm` `.md` `.markdown` | Visible prose only — scripts, styles, navigation, and code blocks are skipped |
+| Plain text | `.txt` | Read directly (UTF-8, falls back to Windows-1252) |
+| Images | `.png` `.jpg` `.jpeg` `.tif` `.tiff` `.bmp` `.gif` `.webp` | Tesseract OCR (multi-page TIFFs supported) — requires Tesseract installed |
 
 ### 🎵 Audio Processing
 - Speed adjustment (0.5x - 2.0x)
@@ -44,8 +49,8 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 
 ### Prerequisites
 - Python 3.8+
-- FFmpeg (audio processing)
-- Tesseract OCR (for scanned PDFs)
+- FFmpeg and Tesseract OCR: **`SETUP.sh` installs these for you** (via Homebrew,
+  apt, dnf, pacman or zypper; it may ask for your password)
 
 ### Installation
 
@@ -54,60 +59,120 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 git clone https://github.com/emsilver987/Free_PDF_To_Speech.git
 cd Free_PDF_To_Speech
 
-# Run one-time setup (installs dependencies, creates directories)
+# Run one-time setup (installs system tools + Python dependencies)
 chmod +x SETUP.sh
 ./SETUP.sh
 ```
 
+> On Windows, `SETUP.sh` won't run natively — follow the Windows steps in
+> [Virtual Environment](#-virtual-environment) below instead.
+
 The setup script will:
-- ✅ Create a Python virtual environment
-- ✅ Install all dependencies
-- ✅ Create runtime directories (uploads/, outputs/, jobs/)
-- ✅ Check for system dependencies (ffmpeg, tesseract)
-- ✅ Show startup instructions
+- ✅ Install ffmpeg and tesseract with your system's package manager (stops with clear
+  instructions if it can't)
+- ✅ Create a Python virtual environment and install all dependencies
+- ✅ Install the test tools and enable the pre-commit hook
+- ✅ Offer to start the app
+
+If `./start.sh` ever finds ffmpeg or tesseract missing, it offers to run `SETUP.sh` for you.
+
+> **Ubuntu note:** ffmpeg and tesseract live in Ubuntu's `universe` repository. If it's
+> disabled, `SETUP.sh` enables it by adding `/etc/apt/sources.list.d/ubuntu-universe.sources`
+> (your existing `ubuntu.sources` is left untouched; delete the new file to undo).
+
+### 🐍 Virtual Environment
+
+All Python dependencies live in a virtual environment in `venv/`. **Activate it in every
+new terminal** before running the backend or installing packages. Your prompt will show
+`(venv)` when it's active.
+
+**Linux / macOS** (bash or zsh):
+```bash
+python3 -m venv venv          # first time only
+source venv/bin/activate
+pip install -r requirements-dev.txt   # first time, or after requirements change
+```
+
+**Windows — Command Prompt:**
+```bat
+python -m venv venv
+venv\Scripts\activate.bat
+pip install -r requirements-dev.txt
+```
+
+**Windows — PowerShell:**
+```powershell
+python -m venv venv
+venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+```
+If PowerShell says running scripts is disabled, allow local scripts for your user once,
+then activate again:
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
+**Leaving the environment** (all platforms): `deactivate`
+
+**Moved or renamed the project folder?** A venv stores its absolute path, so after a
+move `pip`, `flask`, and `activate` stop working (errors like
+`cannot execute: required file not found` or `bad interpreter`). Repair it in place
+without deleting anything:
+```bash
+python3 -m venv venv                                   # rewrites activate scripts
+venv/bin/python -m pip install --force-reinstall pip -r requirements-dev.txt
+```
+(On Windows use `python` and `venv\Scripts\python`.)
 
 ### Starting the Application
 
-The application needs **TWO terminals** running simultaneously.
+One command starts the backend API and the web UI, waits until the API is healthy,
+and opens the UI in your browser:
 
-**Option 1: Using the provided startup scripts**
-
-Terminal 1 (Backend API):
 ```bash
 ./start.sh
-# Runs on http://localhost:5000
 ```
 
-Terminal 2 (Frontend Web UI):
+```
+================================================================
+  ✅ Document to Speech is running
+
+  👉 Web UI (open this):  http://localhost:8080
+     Backend API:         http://localhost:5000/api
+     API health check:    http://localhost:5000/api/health
+================================================================
+```
+
+Press **Ctrl+C** to stop both servers. Output from each server is prefixed with
+`[backend]` or `[frontend]`.
+
+| Option | Effect |
+|--------|--------|
+| `./start.sh --no-browser` | Don't open a browser (e.g. over SSH) |
+| `FRONTEND_PORT=8090 ./start.sh` | Serve the UI on another port if 8080 is taken |
+
+> **Which link do I open?** The web UI (port 8080). The `Running on http://...:5000`
+> lines Flask prints are the **backend API**. Opening one shows a JSON health status
+> with a link to the UI, not the app itself.
+
+The UI talks to the API on whatever host it was loaded from, so you can also open
+`http://<your-computer's-IP>:8080` from a phone or another computer on your network.
+
+**Manual startup** (two terminals, venv active in both):
 ```bash
-./start-frontend.sh
-# Runs on http://localhost:8080
+python run.py                                    # Terminal 1: backend API on :5000
+python -m http.server 8080 --directory frontend  # Terminal 2: web UI on :8080
 ```
-
-**Option 2: Manual startup**
-
-Terminal 1 (Backend API):
-```bash
-source venv/bin/activate
-python run.py
-# API runs on http://localhost:5000
-```
-
-Terminal 2 (Frontend):
-```bash
-source venv/bin/activate
-python -m http.server 8080 --directory frontend
-# UI runs on http://localhost:8080
-```
-
-Then **open your browser to:** `http://localhost:8080`
 
 ### Troubleshooting Startup
 
-**"API Unavailable" error in UI?**
-- Make sure backend is running: `python run.py` in Terminal 1
-- Check that http://localhost:5000/api/health returns a response
-- Both terminals must be active simultaneously
+**"Port ... is already in use"?**
+- Port 5000: Document to Speech (or another app) is already running. Stop it first.
+- Port 8080: another program uses it. Run `FRONTEND_PORT=8090 ./start.sh`.
+
+**"API Unavailable" banner in the UI?**
+- Check that http://localhost:5000/api/health returns a response.
+- If you started the servers manually, make sure `python run.py` is still running.
 
 **"Permission denied" on SETUP.sh?**
 ```bash
@@ -116,20 +181,9 @@ chmod +x SETUP.sh
 ```
 
 **Windows users:**
-```bash
-# Create venv
-python -m venv venv
-venv\Scripts\Activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Start backend
-python run.py
-
-# In another terminal:
-python -m http.server 8080 --directory frontend
-```
+`start.sh` needs a bash shell: run it from Git Bash, or use the **manual startup**
+steps above in two Command Prompt/PowerShell windows (with the venv activated, see
+[Virtual Environment](#-virtual-environment)).
 
 ---
 
@@ -137,7 +191,7 @@ python -m http.server 8080 --directory frontend
 
 ### Web UI
 
-1. **Upload PDFs**: Drag files into the drop zone or click to browse
+1. **Upload files**: Drag documents, ebooks, web pages, or images into the drop zone, or click to browse
 2. **Configure**: Select TTS engine, voice, and playback speed
 3. **Process**: Click "Convert" to start processing
 4. **Monitor**: Check the Jobs tab for real-time status
@@ -147,7 +201,7 @@ python -m http.server 8080 --directory frontend
 
 See [API.md](./API.md) for complete endpoint documentation.
 
-#### Convert a Single PDF
+#### Convert a Single File
 ```bash
 curl -X POST http://localhost:5000/api/convert \
   -F "file=@document.pdf" \
@@ -160,16 +214,75 @@ curl -X POST http://localhost:5000/api/convert \
 #### Batch Processing
 ```bash
 curl -X POST http://localhost:5000/api/batch \
-  -F "files=@doc1.pdf" \
-  -F "files=@doc2.pdf" \
+  -F "files=@report.pdf" \
+  -F "files=@notes.md" \
+  -F "files=@scan.png" \
   -F "engine=gtts" \
   -F "speed=1.0"
 ```
 
 #### Check Job Status
 ```bash
-curl http://localhost:5000/api/jobs/{job_id}
+curl http://localhost:5000/api/jobs/{job_id}   # one job (includes progress/ETA fields)
+curl http://localhost:5000/api/jobs            # every job, newest first
 ```
+
+### 💾 Jobs Persist Between Sessions
+
+Every conversion gets its own folder in `jobs/` (at the project root, git-ignored):
+
+```
+jobs/<job_id>/
+├── job.json        # status, settings, progress and timings
+├── report.pdf      # the original document you uploaded
+└── report.mp3      # the finished audio (named after the document)
+```
+
+- The **Jobs** tab lists everything in `jobs/`, including conversions from earlier sessions.
+- Jobs that were still queued, or interrupted mid-conversion, **resume automatically**
+  when the server starts again.
+- The ETA starts from typical speeds and then learns from conversions finished on your
+  machine, so it gets more accurate the more you use it.
+- To free up space, delete a job's folder (or all of `jobs/`) while the app is stopped.
+
+---
+
+## 🧪 Testing
+
+| Suite | Location | Tool | Minimum coverage | Config |
+|-------|----------|------|------------------|--------|
+| Backend | `tests/` | [pytest](https://docs.pytest.org/) + [pytest-cov](https://pytest-cov.readthedocs.io/) | 80% (lines + branches of `backend/`) | `pyproject.toml` |
+| Frontend | `frontend-tests/` | [Jest](https://jestjs.io/) + jsdom | 60% (statements, branches, functions, lines of `frontend/`) | `package.json` |
+
+**Backend** (virtual environment active):
+```bash
+pip install -r requirements-dev.txt   # once (SETUP.sh does this)
+pytest                                # all tests + coverage report
+pytest --cov-report=html              # browsable report in htmlcov/index.html
+```
+
+**Frontend** (requires [Node.js](https://nodejs.org/)):
+```bash
+npm install                           # once (SETUP.sh does this)
+npm test                              # all tests + coverage; HTML report in coverage-frontend/
+```
+
+Neither suite needs network, ffmpeg, or Tesseract: speech synthesis, OCR, and (for the
+frontend) the backend API are mocked. The frontend tests load the real `index.html`
+and drive it like a user would: adding/removing files, converting, reading job status.
+
+### Pre-commit hook
+
+A tracked hook in `.githooks/pre-commit` runs **both** suites before every commit,
+prints how long each took (plus the slowest backend tests), and blocks the commit if
+any test fails or either suite is under its coverage threshold. `SETUP.sh`
+enables it; to enable it manually (once per clone):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+In an emergency you can skip it with `git commit --no-verify`.
 
 ---
 
@@ -180,20 +293,29 @@ curl http://localhost:5000/api/jobs/{job_id}
 ├── backend/                          # Flask API server
 │   ├── app.py                       # Main API application
 │   ├── converters/
-│   │   ├── pdf_processor.py        # PDF extraction + OCR
+│   │   ├── document_processor.py   # Picks an extractor per file type
+│   │   ├── pdf_processor.py        # PDF/ebook extraction + OCR
+│   │   ├── pipeline.py             # Extract → speak → post-process
 │   │   ├── tts_engine.py           # TTS abstraction layer
 │   │   └── audio_processor.py      # Speed, volume, format conversion
+│   ├── frontend_server.py          # Serves the UI + its config.js (used by start.sh)
 │   └── tasks/
-│       └── job_queue.py            # Async job processing
+│       └── job_queue.py            # Persistent jobs, background queue, ETA
 ├── frontend/
-│   └── index.html                  # Modern web UI (no build required)
+│   ├── index.html                  # Modern web UI (no build required)
+│   └── app.js                      # UI behaviour
+├── frontend-tests/                  # Jest suite (run: npm test)
 ├── examples/                        # Integration examples & scripts
 ├── legacy/                          # Original simple scripts
-├── uploads/                         # Temporary PDF uploads
-├── outputs/                         # Generated audio files
-├── jobs/                            # Job metadata & history
+├── jobs/                            # One folder per job: document, audio, status (git-ignored)
+├── tests/                           # pytest suite (run: pytest)
+├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
 ├── requirements.txt                # Python dependencies
+├── requirements-dev.txt            # + pytest, pytest-cov
+├── pyproject.toml                  # pytest & coverage config (80% minimum)
+├── package.json                    # Jest config (60% minimum)
 ├── SETUP.sh                        # Quick setup script
+├── start.sh                        # Starts backend + UI, opens browser
 ├── API.md                          # REST API documentation
 └── README.md                       # This file
 ```
@@ -230,10 +352,9 @@ export MAX_FILE_SIZE=100  # MB
 ## 🐛 Troubleshooting
 
 ### Module Import Errors
+Make sure the virtual environment is activated (see
+[Virtual Environment](#-virtual-environment)), then reinstall dependencies:
 ```bash
-# Ensure virtual environment is activated
-source venv/bin/activate
-# Reinstall dependencies
 pip install -r requirements.txt
 ```
 
@@ -248,7 +369,7 @@ sudo apt install ffmpeg
 # Windows: Download from https://ffmpeg.org/download.html
 ```
 
-### "Tesseract not found" (OCR)
+### "Tesseract not found" (images / OCR)
 ```bash
 # macOS
 brew install tesseract
@@ -363,7 +484,9 @@ MIT License - See [LICENSE](./LICENSE) file
 ## 🙏 Credits
 
 Built on top of:
-- [PyMuPDF](https://pymupdf.readthedocs.io/) - PDF processing
+- [PyMuPDF](https://pymupdf.readthedocs.io/) - PDF & ebook processing
+- [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) & [Python-Markdown](https://python-markdown.github.io/) - HTML/Markdown text
+- [python-docx](https://python-docx.readthedocs.io/), [odfpy](https://github.com/eea/odfpy), [striprtf](https://github.com/joshy/striprtf) - Office documents
 - [gTTS](https://gtts.readthedocs.io/) - Google Text-to-Speech
 - [pyttsx3](https://pyttsx3.readthedocs.io/) - Offline TTS
 - [pydub](https://github.com/jiaaro/pydub) - Audio processing

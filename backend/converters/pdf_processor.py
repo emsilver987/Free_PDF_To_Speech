@@ -84,12 +84,15 @@ class PDFProcessor:
     def get_metadata(self, pdf_path):
         """Extract PDF metadata"""
         doc = fitz.open(pdf_path)
-        metadata = doc.metadata
-        doc.close()
-        
+        try:
+            metadata = doc.metadata
+            page_count = len(doc)  # must be read before close()
+        finally:
+            doc.close()
+
         return {
             "title": metadata.get("title", ""),
             "author": metadata.get("author", ""),
             "subject": metadata.get("subject", ""),
-            "pages": len(doc)
+            "pages": page_count
         }

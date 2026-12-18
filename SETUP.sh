@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# PDF-to-Speech Enhanced Setup Script
+# Document-to-Speech Setup Script
 # This script sets up the environment and optionally starts the application
 
 set -e
@@ -8,7 +8,7 @@ set -e
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 cd "$SCRIPT_DIR"
 
-echo "🎵 PDF-to-Speech Enhanced - Setup & Run"
+echo "🎵 Document to Speech - Setup & Run"
 echo "========================================"
 echo ""
 
@@ -29,6 +29,141 @@ fi
 PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
 echo -e "${GREEN}✅ Python${NC} $PYTHON_VERSION"
 
+# --- System tools ----------------------------------------------------------------
+# ffmpeg (audio speed/volume/format) and tesseract (OCR for images and scanned PDFs)
+# are programs, not Python packages, so pip can't install them. Detect the OS and use
+# its package manager; sudo will ask for your password if needed.
+system_tools_missing() {
+    local missing=""
+    { command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; } || missing="$missing ffmpeg"
+    command -v tesseract >/dev/null 2>&1 || missing="$missing tesseract"
+    echo "$missing"
+}
+
+# Sets OS_NAME (for messages) and PKG (brew|apt|dnf|pacman|zypper|winget|choco|scoop|unknown)
+detect_os() {
+    OS_NAME="unknown"; OS_ID=""; PKG="unknown"
+    case "$(uname -s)" in
+        Darwin)
+            OS_NAME="macOS $(sw_vers -productVersion 2>/dev/null)"
+            PKG="brew" ;;
+        Linux)
+            if [ -r /etc/os-release ]; then
+                . /etc/os-release
+                OS_NAME="${PRETTY_NAME:-Linux}"
+                OS_ID="$ID"
+                case " $ID $ID_LIKE " in
+                    *" ubuntu "*|*" debian "*) PKG="apt" ;;
+                    *" fedora "*|*" rhel "*|*" centos "*) PKG="dnf" ;;
+                    *" arch "*) PKG="pacman" ;;
+                    *" suse "*|*" opensuse "*) PKG="zypper" ;;
+                esac
+            fi ;;
+        MINGW*|MSYS*|CYGWIN*)
+            OS_NAME="Windows ($(uname -s | cut -d_ -f1))"
+            if command -v winget >/dev/null 2>&1; then PKG="winget"
+            elif command -v choco >/dev/null 2>&1; then PKG="choco"
+            elif command -v scoop >/dev/null 2>&1; then PKG="scoop"
+            fi ;;
+    esac
+}
+
+# Ubuntu keeps ffmpeg and tesseract in the "universe" repository, which some
+# installs have disabled ("Package 'ffmpeg' has no installation candidate").
+UNIVERSE_FILE="/etc/apt/sources.list.d/ubuntu-universe.sources"
+
+apt_can_see_tools() {
+    ! apt-cache policy ffmpeg 2>/dev/null | grep -q "Candidate: (none)" \
+        && apt-cache policy ffmpeg 2>/dev/null | grep -q "Candidate:" \
+        && apt-cache show tesseract-ocr >/dev/null 2>&1
+}
+
+ensure_ubuntu_universe() {
+    [ "$OS_ID" = "ubuntu" ] || return 0
+    apt_can_see_tools && return 0
+
+    echo -e "${YELLOW}ℹ️  ffmpeg and tesseract are in Ubuntu's 'universe' repository, which is disabled"
+    echo -e "   on this system. Enabling it (official Ubuntu repository; uses sudo)...${NC}"
+    local deb822="/etc/apt/sources.list.d/ubuntu.sources"
+    if [ -f "$deb822" ]; then
+        # Ubuntu 24.04+ (deb822 format). add-apt-repository can't enable components
+        # here (it only edits /etc/apt/sources.list), so add a separate, additive
+        # file instead of rewriting ubuntu.sources. Delete it to undo.
+        local content
+        content=$(python3 "$SCRIPT_DIR/scripts/universe_sources.py" "$deb822")
+        if [ -n "$content" ]; then
+            printf '%s\n' "$content" | $SUDO tee "$UNIVERSE_FILE" >/dev/null
+            echo -e "   Added ${UNIVERSE_FILE}"
+        fi
+    else
+        # Older releases with a one-line sources.list: add-apt-repository works here
+        command -v add-apt-repository >/dev/null 2>&1 || $SUDO apt-get install -y software-properties-common
+        $SUDO add-apt-repository -y -n universe
+    fi
+}
+
+install_system_tools() {
+    SUDO=""
+    [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ] && command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+
+    case "$PKG" in
+        brew)
+            if ! command -v brew >/dev/null 2>&1; then
+                echo -e "${RED}❌ Homebrew is not installed.${NC} Install it from https://brew.sh, then re-run ./SETUP.sh"
+                return 1
+            fi
+            brew install ffmpeg tesseract ;;
+        apt)
+            ensure_ubuntu_universe
+            # A broken third-party repo can make "update" fail; don't let that block the install
+            $SUDO apt-get update || echo -e "${YELLOW}⚠️  'apt-get update' reported errors (often a third-party repository); continuing${NC}"
+            if ! apt_can_see_tools; then
+                echo -e "${RED}❌ apt still can't find ffmpeg/tesseract after enabling 'universe'.${NC}"
+                echo "   Check: apt-cache policy ffmpeg   and the files in /etc/apt/sources.list.d/"
+                return 1
+            fi
+            $SUDO apt-get install -y ffmpeg tesseract-ocr tesseract-ocr-eng ;;
+        dnf)
+            # Fedora ships ffmpeg-free by default; full ffmpeg needs RPM Fusion
+            $SUDO dnf install -y ffmpeg-free tesseract tesseract-langpack-eng \
+                || $SUDO dnf install -y ffmpeg tesseract tesseract-langpack-eng ;;
+        pacman)
+            $SUDO pacman -S --needed --noconfirm ffmpeg tesseract tesseract-data-eng ;;
+        zypper)
+            $SUDO zypper install -y ffmpeg tesseract-ocr tesseract-ocr-traineddata-english ;;
+        winget)
+            winget install -e --accept-source-agreements --accept-package-agreements Gyan.FFmpeg
+            winget install -e --accept-source-agreements --accept-package-agreements UB-Mannheim.TesseractOCR
+            echo -e "${YELLOW}ℹ️  Open a new terminal afterwards so Windows picks up the new PATH.${NC}" ;;
+        choco)
+            choco install -y ffmpeg tesseract ;;
+        scoop)
+            scoop install ffmpeg tesseract ;;
+        *)
+            echo -e "${RED}❌ Don't know how to install packages on $OS_NAME.${NC}"
+            return 1 ;;
+    esac
+}
+
+detect_os
+echo -e "${GREEN}✅ Detected:${NC} $OS_NAME → package manager: $PKG"
+
+MISSING=$(system_tools_missing)
+if [ -z "$MISSING" ]; then
+    echo -e "${GREEN}✅ ffmpeg and tesseract${NC} already installed"
+else
+    echo -e "${BLUE}🔧 Installing system tools:${NC}$MISSING"
+    install_system_tools || true
+    hash -r 2>/dev/null   # forget cached "command not found" lookups
+    MISSING=$(system_tools_missing)
+    if [ -n "$MISSING" ]; then
+        echo -e "${RED}❌ Could not install:${NC}$MISSING  (on $OS_NAME, using $PKG)"
+        echo "   See the installer output above for the reason. Fix it, then run ./SETUP.sh again."
+        exit 1
+    fi
+    echo -e "${GREEN}✅ ffmpeg and tesseract${NC} installed"
+fi
+
 # Create virtual environment if it doesn't exist
 if [ ! -d "venv" ]; then
     echo -e "${BLUE}📦 Creating virtual environment...${NC}"
@@ -41,77 +176,45 @@ fi
 echo -e "${BLUE}🔄 Activating virtual environment...${NC}"
 source venv/bin/activate
 
-# Install/upgrade dependencies
+# Install/upgrade dependencies (dev file includes runtime deps + test tools)
 echo -e "${BLUE}📚 Installing Python dependencies...${NC}"
-pip install -q -r requirements.txt
+pip install -q -r requirements-dev.txt
 
-# Create runtime directories
-echo -e "${BLUE}📁 Creating runtime directories...${NC}"
-mkdir -p uploads outputs jobs
+# Frontend test tools (Jest) - needs Node.js
+if command -v npm >/dev/null 2>&1; then
+    echo -e "${BLUE}📚 Installing frontend test dependencies...${NC}"
+    npm install --no-audit --no-fund --silent
+else
+    echo -e "${YELLOW}⚠️  npm${NC} not found - install Node.js to run frontend tests (required by the pre-commit hook)"
+fi
+
+# Enable the tracked pre-commit hook (tests + coverage must pass to commit)
+if [ -d .git ]; then
+    git config core.hooksPath .githooks
+    echo -e "${GREEN}✅ Pre-commit hook${NC} enabled (tests + coverage run on every commit)"
+fi
+
+# Job storage (each job keeps its document + audio in jobs/<id>/)
+mkdir -p jobs
 
 echo ""
 echo -e "${GREEN}✅ Setup complete!${NC}"
-echo ""
-
-# Check system dependencies
-echo -e "${BLUE}🔍 Checking system dependencies...${NC}"
-FFMPEG_OK=false
-TESSERACT_OK=false
-
-if command -v ffmpeg &> /dev/null; then
-    echo -e "${GREEN}✅ ffmpeg${NC} found"
-    FFMPEG_OK=true
-else
-    echo -e "${YELLOW}⚠️  ffmpeg${NC} not found (required for audio processing)"
-    echo "   Install: brew install ffmpeg (macOS) or sudo apt install ffmpeg (Ubuntu)"
-fi
-
-if command -v tesseract &> /dev/null; then
-    echo -e "${GREEN}✅ tesseract${NC} found"
-    TESSERACT_OK=true
-else
-    echo -e "${YELLOW}⚠️  tesseract${NC} not found (only needed for scanned PDFs)"
-    echo "   Install: brew install tesseract (macOS) or sudo apt install tesseract-ocr (Ubuntu)"
-fi
-
 echo ""
 echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
 echo "🚀 Ready to start the application!"
 echo ""
-echo "The application needs TWO terminals running simultaneously:"
-echo ""
-echo -e "${BLUE}Terminal 1 - Backend API:${NC}"
-echo "  python run.py"
-echo "  (API will run on http://localhost:5000)"
-echo ""
-echo -e "${BLUE}Terminal 2 - Frontend Web UI:${NC}"
-echo "  python -m http.server 8080 --directory frontend"
-echo "  (UI will run on http://localhost:8080)"
-echo ""
-echo "Then open your browser to: ${BLUE}http://localhost:8080${NC}"
+echo "Start the backend API and web UI together (opens your browser):"
+echo -e "  ${BLUE}./start.sh${NC}"
 echo ""
 echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 echo ""
 
-# Ask if user wants to start services
-read -p "Start both services now? (y/n) " -n 1 -r
-echo
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-    echo ""
-    echo "⚠️  This script can only start one service (backend)"
-    echo "Please open a second terminal and run:"
-    echo "  cd $SCRIPT_DIR"
-    echo "  source venv/bin/activate"
-    echo "  python -m http.server 8080 --directory frontend"
-    echo ""
-    echo "Starting backend API..."
-    echo ""
-    echo -e "${GREEN}═══════════════════════════════════════════════════════════════${NC}"
-    python run.py
-else
-    echo ""
-    echo "Run this command in another terminal to start the frontend:"
-    echo "  cd $SCRIPT_DIR && source venv/bin/activate && python -m http.server 8080 --directory frontend"
-    echo ""
+# start.sh calls "SETUP.sh --no-start" when it finds missing tools
+if [ "${1:-}" != "--no-start" ]; then
+    read -p "Start it now? (y/n) " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        exec ./start.sh
+    fi
 fi

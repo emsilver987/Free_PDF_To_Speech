@@ -1,0 +1,19 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["backend"]
+addopts = "--cov --cov-report=term-missing"
+filterwarnings = [
+    # Noise from third-party libraries, not from this project
+    "ignore:Couldn't find ff:RuntimeWarning",
+    "ignore:builtin type .* has no __module__ attribute:DeprecationWarning",
+    "ignore:'audioop' is deprecated:DeprecationWarning",
+]
+
+[tool.coverage.run]
+source = ["backend"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = false

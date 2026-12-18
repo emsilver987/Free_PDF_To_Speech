@@ -1,1 +1,1 @@
-"""Backend package for PDF-to-Speech API"""
+"""Backend package for the Document-to-Speech API"""

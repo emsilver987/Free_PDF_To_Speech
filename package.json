@@ -1,0 +1,23 @@
+{
+  "name": "document-to-speech-frontend-tests",
+  "private": true,
+  "description": "Jest tests for the frontend in frontend/",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "jest": "29.7.0",
+    "jest-environment-jsdom": "29.7.0"
+  },
+  "jest": {
+    "testEnvironment": "jsdom",
+    "roots": ["<rootDir>/frontend-tests"],
+    "collectCoverage": true,
+    "collectCoverageFrom": ["frontend/**/*.js"],
+    "coverageReporters": ["text", "html"],
+    "coverageDirectory": "coverage-frontend",
+    "coverageThreshold": {
+      "global": { "statements": 60, "branches": 60, "functions": 60, "lines": 60 }
+    }
+  }
+}
