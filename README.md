@@ -9,12 +9,13 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 - Real-time TTS engine & voice selection
 - Speed control (0.5x - 2.0x)
 - Batch file processing
-- Live job status tracking
+- Live job status with progress bar and estimated time remaining
+- Jobs (and their audio) persist between sessions
 - One-click audio download
 
 ### 🔌 REST API
 - Single & batch file conversion endpoints
-- Async job queue for large documents
+- Async job queue for large documents; unfinished jobs resume after a restart
 - Voice listing by engine
 - Job status polling
 - Direct audio file downloads
@@ -48,8 +49,8 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 
 ### Prerequisites
 - Python 3.8+
-- FFmpeg (audio processing)
-- Tesseract OCR (for images and scanned PDFs)
+- FFmpeg and Tesseract OCR: **`SETUP.sh` installs these for you** (via Homebrew,
+  apt, dnf, pacman or zypper; it may ask for your password)
 
 ### Installation
 
@@ -58,7 +59,7 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 git clone https://github.com/emsilver987/Free_PDF_To_Speech.git
 cd Free_PDF_To_Speech
 
-# Run one-time setup (installs dependencies, creates directories)
+# Run one-time setup (installs system tools + Python dependencies)
 chmod +x SETUP.sh
 ./SETUP.sh
 ```
@@ -67,11 +68,13 @@ chmod +x SETUP.sh
 > [Virtual Environment](#-virtual-environment) below instead.
 
 The setup script will:
-- ✅ Create a Python virtual environment
-- ✅ Install all dependencies
-- ✅ Create runtime directories (uploads/, outputs/, jobs/)
-- ✅ Check for system dependencies (ffmpeg, tesseract)
-- ✅ Show startup instructions
+- ✅ Install ffmpeg and tesseract with your system's package manager (stops with clear
+  instructions if it can't)
+- ✅ Create a Python virtual environment and install all dependencies
+- ✅ Install the test tools and enable the pre-commit hook
+- ✅ Offer to start the app
+
+If `./start.sh` ever finds ffmpeg or tesseract missing, it offers to run `SETUP.sh` for you.
 
 ### 🐍 Virtual Environment
 
@@ -119,46 +122,53 @@ venv/bin/python -m pip install --force-reinstall pip -r requirements-dev.txt
 
 ### Starting the Application
 
-The application needs **TWO terminals** running simultaneously.
+One command starts the backend API and the web UI, waits until the API is healthy,
+and opens the UI in your browser:
 
-**Option 1: Using the provided startup scripts**
-
-Terminal 1 (Backend API):
 ```bash
 ./start.sh
-# Runs on http://localhost:5000
 ```
 
-Terminal 2 (Frontend Web UI):
+```
+================================================================
+  ✅ Document to Speech is running
+
+  👉 Web UI (open this):  http://localhost:8080
+     Backend API:         http://localhost:5000/api
+     API health check:    http://localhost:5000/api/health
+================================================================
+```
+
+Press **Ctrl+C** to stop both servers. Output from each server is prefixed with
+`[backend]` or `[frontend]`.
+
+| Option | Effect |
+|--------|--------|
+| `./start.sh --no-browser` | Don't open a browser (e.g. over SSH) |
+| `FRONTEND_PORT=8090 ./start.sh` | Serve the UI on another port if 8080 is taken |
+
+> **Which link do I open?** The web UI (port 8080). The `Running on http://...:5000`
+> lines Flask prints are the **backend API**. Opening one shows a JSON health status
+> with a link to the UI, not the app itself.
+
+The UI talks to the API on whatever host it was loaded from, so you can also open
+`http://<your-computer's-IP>:8080` from a phone or another computer on your network.
+
+**Manual startup** (two terminals, venv active in both):
 ```bash
-./start-frontend.sh
-# Runs on http://localhost:8080
+python run.py                                    # Terminal 1: backend API on :5000
+python -m http.server 8080 --directory frontend  # Terminal 2: web UI on :8080
 ```
-
-**Option 2: Manual startup**
-
-Terminal 1 (Backend API):
-```bash
-source venv/bin/activate
-python run.py
-# API runs on http://localhost:5000
-```
-
-Terminal 2 (Frontend):
-```bash
-source venv/bin/activate
-python -m http.server 8080 --directory frontend
-# UI runs on http://localhost:8080
-```
-
-Then **open your browser to:** `http://localhost:8080`
 
 ### Troubleshooting Startup
 
-**"API Unavailable" error in UI?**
-- Make sure backend is running: `python run.py` in Terminal 1
-- Check that http://localhost:5000/api/health returns a response
-- Both terminals must be active simultaneously
+**"Port ... is already in use"?**
+- Port 5000: Document to Speech (or another app) is already running. Stop it first.
+- Port 8080: another program uses it. Run `FRONTEND_PORT=8090 ./start.sh`.
+
+**"API Unavailable" banner in the UI?**
+- Check that http://localhost:5000/api/health returns a response.
+- If you started the servers manually, make sure `python run.py` is still running.
 
 **"Permission denied" on SETUP.sh?**
 ```bash
@@ -167,9 +177,9 @@ chmod +x SETUP.sh
 ```
 
 **Windows users:**
-The `.sh` scripts don't run natively. Activate the venv (see
-[Virtual Environment](#-virtual-environment)) in two terminals, then run
-`python run.py` in one and `python -m http.server 8080 --directory frontend` in the other.
+`start.sh` needs a bash shell: run it from Git Bash, or use the **manual startup**
+steps above in two Command Prompt/PowerShell windows (with the venv activated, see
+[Virtual Environment](#-virtual-environment)).
 
 ---
 
@@ -209,8 +219,27 @@ curl -X POST http://localhost:5000/api/batch \
 
 #### Check Job Status
 ```bash
-curl http://localhost:5000/api/jobs/{job_id}
+curl http://localhost:5000/api/jobs/{job_id}   # one job (includes progress/ETA fields)
+curl http://localhost:5000/api/jobs            # every job, newest first
 ```
+
+### 💾 Jobs Persist Between Sessions
+
+Every conversion gets its own folder in `jobs/` (at the project root, git-ignored):
+
+```
+jobs/<job_id>/
+├── job.json        # status, settings, progress and timings
+├── report.pdf      # the original document you uploaded
+└── report.mp3      # the finished audio (named after the document)
+```
+
+- The **Jobs** tab lists everything in `jobs/`, including conversions from earlier sessions.
+- Jobs that were still queued, or interrupted mid-conversion, **resume automatically**
+  when the server starts again.
+- The ETA starts from typical speeds and then learns from conversions finished on your
+  machine, so it gets more accurate the more you use it.
+- To free up space, delete a job's folder (or all of `jobs/`) while the app is stopped.
 
 ---
 
@@ -265,17 +294,16 @@ In an emergency you can skip it with `git commit --no-verify`.
 │   │   ├── pipeline.py             # Extract → speak → post-process
 │   │   ├── tts_engine.py           # TTS abstraction layer
 │   │   └── audio_processor.py      # Speed, volume, format conversion
+│   ├── frontend_server.py          # Serves the UI + its config.js (used by start.sh)
 │   └── tasks/
-│       └── job_queue.py            # Async job processing
+│       └── job_queue.py            # Persistent jobs, background queue, ETA
 ├── frontend/
 │   ├── index.html                  # Modern web UI (no build required)
 │   └── app.js                      # UI behaviour
 ├── frontend-tests/                  # Jest suite (run: npm test)
 ├── examples/                        # Integration examples & scripts
 ├── legacy/                          # Original simple scripts
-├── uploads/                         # Temporary uploads
-├── outputs/                         # Generated audio files
-├── jobs/                            # Job metadata & history
+├── jobs/                            # One folder per job: document, audio, status (git-ignored)
 ├── tests/                           # pytest suite (run: pytest)
 ├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
 ├── requirements.txt                # Python dependencies
@@ -283,6 +311,7 @@ In an emergency you can skip it with `git commit --no-verify`.
 ├── pyproject.toml                  # pytest & coverage config (80% minimum)
 ├── package.json                    # Jest config (60% minimum)
 ├── SETUP.sh                        # Quick setup script
+├── start.sh                        # Starts backend + UI, opens browser
 ├── API.md                          # REST API documentation
 └── README.md                       # This file
 ```

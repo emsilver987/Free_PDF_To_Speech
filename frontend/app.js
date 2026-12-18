@@ -1,4 +1,9 @@
-const API_BASE = "http://localhost:5000/api";
+// Talk to the backend on whichever host served this page, so the UI also works when
+// opened from another device on the network (e.g. http://192.168.1.87:8080).
+// config.js (served by backend/frontend_server.py) gives the API port when 5000 was taken.
+const API_HOST = (window.location.protocol.startsWith("http") && window.location.hostname) || "localhost";
+const API_PORT = (window.DTS_CONFIG && window.DTS_CONFIG.apiPort) || 5000;
+const API_BASE = `http://${API_HOST}:${API_PORT}/api`;
 
 // Keep in sync with SUPPORTED_EXTENSIONS in backend/converters/document_processor.py
 const SUPPORTED_EXTENSIONS = [
@@ -16,7 +21,8 @@ function escapeHtml(value) {
 }
 
 let selectedFiles = [];
-let jobs = [];
+const JOBS_POLL_MS = 2000;
+let jobsPollTimer = null;
 
 // Elements
 const dropZone = document.getElementById("dropZone");
@@ -73,6 +79,19 @@ jobsList.addEventListener("click", (e) => {
 });
 
 engineSelect.addEventListener("change", loadVoices);
+voiceSelect.addEventListener("change", () => {
+    rememberVoice(engineSelect.value, voiceSelect.value);
+    setLanguage(languageOf(currentVoices.find(v => v.id === voiceSelect.value)));
+});
+
+// "i" button next to the async checkbox toggles a plain-language explanation
+const asyncInfoBtn = document.getElementById("asyncInfoBtn");
+const asyncInfo = document.getElementById("asyncInfo");
+asyncInfoBtn.addEventListener("click", () => {
+    const open = asyncInfo.hidden;
+    asyncInfo.hidden = !open;
+    asyncInfoBtn.setAttribute("aria-expanded", String(open));
+});
 speedRange.addEventListener("input", (e) => {
     speedValue.textContent = parseFloat(e.target.value).toFixed(1) + "x";
 });
@@ -88,6 +107,8 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
         
         if (tabName === "jobs") {
             refreshJobs();
+        } else {
+            stopJobsPolling();
         }
     });
 });
@@ -125,31 +146,80 @@ function removeFile(idx) {
     updateFileList();
 }
 
+// Voice selection rules:
+//  - The chosen LANGUAGE carries across engines: switching Google TTS -> Offline keeps
+//    French as French, English as English (never the alphabetically-first voice).
+//  - Within an engine, a specific voice the user picked is remembered.
+//  - With nothing chosen yet, English is the default.
+const DEFAULT_LANGUAGE = "en";
+let currentVoices = [];
+
+function storageGet(key) {
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+
+function storageSet(key, value) {
+    try { localStorage.setItem(key, value); } catch (e) { /* storage unavailable */ }
+}
+
+let selectedLanguage = storageGet("dts.language") || DEFAULT_LANGUAGE;
+
+function setLanguage(lang) {
+    if (!lang) return;
+    selectedLanguage = lang;
+    storageSet("dts.language", lang);
+}
+
+function rememberVoice(engine, voiceId) {
+    storageSet(`dts.voice.${engine}`, voiceId);
+}
+
+// Normalised language tag of a voice ("en_US" -> "en-us"); falls back to the name
+function languageOf(voice) {
+    if (!voice) return null;
+    if (voice.lang) return voice.lang.toLowerCase().replace(/_/g, "-");
+    if (/english/i.test(voice.name || "")) return "en";
+    return null;
+}
+
+const baseLanguage = (lang) => (lang || "").split("-")[0];
+
+function chooseVoice(voices, engine, language) {
+    const base = baseLanguage(language);
+    const sameLanguage = voices.filter(v => baseLanguage(languageOf(v)) === base);
+    const saved = voices.find(v => v.id === storageGet(`dts.voice.${engine}`));
+
+    return (saved && sameLanguage.includes(saved) && saved)  // user's pick, same language
+        || sameLanguage.find(v => languageOf(v) === language) // exact variant, e.g. en-us
+        || sameLanguage.find(v => v.default)                  // engine's preferred voice for it
+        || sameLanguage[0]                                    // any voice in that language
+        || voices.find(v => v.default)                        // language unavailable: English
+        || voices[0];
+}
+
 async function loadVoices() {
     const engine = engineSelect.value;
+    let voices;
     try {
-        const response = await fetch(`${API_BASE}/voices?engine=${engine}`);
+        const response = await fetch(`${API_BASE}/voices?engine=${encodeURIComponent(engine)}`);
         const data = await response.json();
-        
-        if (data.voices && data.voices.length > 0) {
-            voiceSelect.innerHTML = data.voices.map(v => 
-                `<option value="${v.id}">${v.name}</option>`
-            ).join("");
-        } else {
-            // Fallback: use sensible defaults
-            const defaults = {
-                gtts: [{ id: "en", name: "English (Google TTS)" }],
-                system: [{ id: "default", name: "System Default" }]
-            };
-            voiceSelect.innerHTML = (defaults[engine] || defaults.gtts)
-                .map(v => `<option value="${v.id}">${v.name}</option>`)
-                .join("");
-        }
+        voices = data.voices && data.voices.length > 0 ? data.voices : null;
     } catch (e) {
         console.error("Failed to load voices:", e);
-        // Fallback on error
-        voiceSelect.innerHTML = `<option value="en">English (Default)</option>`;
     }
+    if (!voices) {
+        // Fallback: sensible English defaults
+        const defaults = {
+            gtts: [{ id: "en", name: "English (Google TTS)", default: true }],
+            system: [{ id: "default", name: "System Default (English when available)", default: true }],
+        };
+        voices = defaults[engine] || defaults.gtts;
+    }
+    currentVoices = voices;
+    voiceSelect.innerHTML = voices.map(v =>
+        `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`
+    ).join("");
+    voiceSelect.value = chooseVoice(voices, engine, selectedLanguage).id;
 }
 
 async function convertFiles() {
@@ -165,13 +235,19 @@ async function convertFiles() {
     formData.append("speed", speedRange.value);
     formData.append("async", asyncCheckbox.checked);
 
+    // /api/convert takes one file in "file"; /api/batch takes several in "files"
+    const single = selectedFiles.length === 1;
     selectedFiles.forEach(file => {
-        formData.append("files", file);
+        formData.append(single ? "file" : "files", file);
     });
 
+    const waitForResult = single && !asyncCheckbox.checked;
     try {
         convertBtn.disabled = true;
-        const endpoint = selectedFiles.length === 1 ? "/convert" : "/batch";
+        if (waitForResult) {
+            convertBtn.textContent = "Converting… please keep this page open";
+        }
+        const endpoint = single ? "/convert" : "/batch";
         const url = `${API_BASE}${endpoint}`;
         
         console.log("Converting files...");
@@ -191,14 +267,13 @@ async function convertFiles() {
         console.log("Response:", data);
 
         if (response.ok || response.status === 202) {
-            showAlert(`${selectedFiles.length} file(s) queued for conversion`, "success");
-            jobs = [...jobs, ...(Array.isArray(data.job_ids) ? data.job_ids : [data.job_id])];
+            showAlert(response.status === 202 || !single
+                ? `${selectedFiles.length} file(s) queued for conversion`
+                : "Conversion finished - download it from the Jobs tab", "success");
             selectedFiles = [];
             updateFileList();
-            
-            if (asyncCheckbox.checked) {
-                document.querySelector('[data-tab="jobs"]').click();
-            }
+            // Show the job(s): progress for queued ones, the download for finished ones
+            document.querySelector('[data-tab="jobs"]').click();
         } else {
             const errorMsg = data.error || data.message || "Conversion failed";
             console.error("Error response:", data);
@@ -207,59 +282,109 @@ async function convertFiles() {
         }
     } catch (e) {
         console.error("Fetch error:", e);
-        showAlert(`Connection error: ${e.message}. Is the API running? (python run.py)`, "error");
+        showAlert(`Connection error: ${e.message}. Is the API running? (./start.sh)`, "error");
         convertBtn.disabled = false;
+    } finally {
+        convertBtn.textContent = "Convert";
     }
 }
 
+function formatDuration(seconds) {
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 60) return `${s} s`;
+    const m = Math.floor(s / 60);
+    return s % 60 ? `${m} min ${s % 60} s` : `${m} min`;
+}
+
+const STAGE_LABELS = {
+    extracting: "Reading document…",
+    synthesizing: "Converting text to speech",
+    finishing_audio: "Finishing audio…",
+};
+
+// Progress bar width and status line for a job, from the server's estimate
+function jobProgress(job) {
+    if (job.status === "completed") {
+        return { percent: 100, text: job.duration_seconds != null
+            ? `Done in ${formatDuration(job.duration_seconds)}` : "Done" };
+    }
+    if (job.status === "failed") {
+        return { percent: 0, text: "Failed" };
+    }
+    if (job.status !== "processing") {
+        return { percent: 0, text: job.resumed ? "Resumed after restart - waiting to start…" : "Waiting in queue…" };
+    }
+    const elapsed = job.elapsed_seconds || 0;
+    if (!job.estimated_seconds) {
+        return { percent: 5, text: STAGE_LABELS.extracting };
+    }
+    // Never show 100% until the server says it's done
+    const percent = Math.min(95, Math.max(5, (elapsed / job.estimated_seconds) * 100));
+    const remaining = job.estimated_seconds - elapsed;
+    const label = STAGE_LABELS[job.stage] || STAGE_LABELS.synthesizing;
+    const eta = remaining > 1 ? `about ${formatDuration(remaining)} left` : "almost done";
+    return { percent, text: `${label.replace(/…$/, "")} - ${eta}` };
+}
+
+function renderJob(job) {
+    const { percent, text } = jobProgress(job);
+    const jobEl = document.createElement("div");
+    jobEl.className = "job-item";
+    jobEl.id = `job-${job.job_id}`;
+    jobEl.innerHTML = `
+        <div class="job-header">
+            <div class="job-name">${escapeHtml(job.filename)}</div>
+            <span class="job-status status-${escapeHtml(job.status)}">${escapeHtml(job.status.toUpperCase())}</span>
+        </div>
+        <div class="job-meta">
+            Added ${escapeHtml(new Date(job.created_at).toLocaleString())}
+        </div>
+        <div class="job-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(percent)}">
+            <div class="progress-bar" style="width: ${percent}%"></div>
+        </div>
+        <div class="job-eta">${escapeHtml(text)}</div>
+        ${job.status === "completed" ? `
+            <div class="job-actions">
+                <button class="btn-primary btn-small" data-download-job="${escapeHtml(job.job_id)}">Download</button>
+            </div>
+        ` : ''}
+        ${job.status === "failed" ? `
+            <div class="job-meta" style="color: #ff4757; margin-top: 8px;">${escapeHtml(job.error)}</div>
+        ` : ''}
+    `;
+    return jobEl;
+}
+
+function stopJobsPolling() {
+    clearTimeout(jobsPollTimer);
+    jobsPollTimer = null;
+}
+
+// Load every job the server knows about (including earlier sessions) and keep
+// refreshing while any are still queued or running and the Jobs tab is open
 async function refreshJobs() {
-    if (jobs.length === 0) {
-        jobsList.innerHTML = '<p style="color: #999; text-align: center;">No jobs yet</p>';
+    stopJobsPolling();
+    let jobs;
+    try {
+        const response = await fetch(`${API_BASE}/jobs`);
+        jobs = (await response.json()).jobs || [];
+    } catch (e) {
+        console.error("Failed to load jobs:", e);
+        jobsList.innerHTML = '<p style="color: #999; text-align: center;">Couldn\'t load jobs - is the API running?</p>';
         return;
     }
 
-    // Build every job card first, then swap them in together (previously each
-    // card replaced the last, so only the final job was ever visible)
-    const cards = [];
-    for (const jobId of jobs) {
-        try {
-            const response = await fetch(`${API_BASE}/jobs/${jobId}`);
-            const job = await response.json();
-            
-            const statusClass = `status-${job.status}`;
-            const progress = job.status === "processing" ? 50 : 
-                           job.status === "completed" ? 100 : 0;
-            
-            const jobEl = document.createElement("div");
-            jobEl.className = "job-item";
-            jobEl.id = `job-${jobId}`;
-            jobEl.innerHTML = `
-                <div class="job-header">
-                    <div class="job-name">${escapeHtml(job.filename)}</div>
-                    <span class="job-status ${statusClass}">${job.status.toUpperCase()}</span>
-                </div>
-                <div class="job-meta">
-                    Started: ${new Date(job.started_at || job.created_at).toLocaleString()}
-                </div>
-                <div class="job-progress">
-                    <div class="progress-bar" style="width: ${progress}%"></div>
-                </div>
-                ${job.status === "completed" ? `
-                    <div class="job-actions">
-                        <button class="btn-primary btn-small" data-download-job="${escapeHtml(jobId)}">Download</button>
-                    </div>
-                ` : ''}
-                ${job.status === "failed" ? `
-                    <div class="job-meta" style="color: #ff4757; margin-top: 8px;">${escapeHtml(job.error)}</div>
-                ` : ''}
-            `;
-            
-            cards.push(jobEl);
-        } catch (e) {
-            console.error(`Failed to load job ${jobId}:`, e);
-        }
+    if (jobs.length === 0) {
+        jobsList.innerHTML = '<p style="color: #999; text-align: center;">No jobs yet</p>';
+    } else {
+        jobsList.replaceChildren(...jobs.map(renderJob));
     }
-    jobsList.replaceChildren(...cards);
+
+    const active = jobs.some(j => j.status === "queued" || j.status === "processing");
+    const jobsTabOpen = document.getElementById("jobs-tab").classList.contains("active");
+    if (active && jobsTabOpen) {
+        jobsPollTimer = setTimeout(refreshJobs, JOBS_POLL_MS);
+    }
 }
 
 function downloadJob(jobId) {
@@ -331,8 +456,8 @@ document.addEventListener('DOMContentLoaded', initializeUI);
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
         handleFiles, removeFile, loadVoices, convertFiles, refreshJobs,
-        checkAPIHealth, initializeUI, escapeHtml, SUPPORTED_EXTENSIONS,
-        getState: () => ({ selectedFiles, jobs }),
-        setJobs: (ids) => { jobs = ids; },
+        checkAPIHealth, initializeUI, escapeHtml, formatDuration, jobProgress,
+        SUPPORTED_EXTENSIONS, JOBS_POLL_MS,
+        getState: () => ({ selectedFiles, polling: jobsPollTimer !== null }),
     };
 }

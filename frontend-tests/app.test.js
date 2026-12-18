@@ -13,6 +13,21 @@ const API = "http://localhost:5000/api";
 let app;
 let routes;
 
+// Shaped like the real /api/voices responses
+const GTTS_VOICES = [
+    { id: "en", name: "English (Google TTS)", lang: "en", default: true },
+    { id: "es", name: "Spanish", lang: "es" },
+    { id: "fr", name: "French", lang: "fr" },
+];
+// espeak lists voices alphabetically: Afrikaans first
+const SYSTEM_VOICES = [
+    { id: "gmw/af", name: "Afrikaans", lang: "af", default: false },
+    { id: "gmw/en", name: "English (Great Britain)", lang: "en-gb", default: false },
+    { id: "gmw/en-us", name: "English (America)", lang: "en-us", default: true },
+    { id: "roa/fr", name: "French (France)", lang: "fr-fr", default: false },
+    { id: "roa/fr-be", name: "French (Belgium)", lang: "fr-be", default: false },
+];
+
 function jsonResponse(body, status = 200) {
     return Promise.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) });
 }
@@ -26,17 +41,30 @@ function file(name, type = "", size = 2048) {
     return new File(["x".repeat(size)], name, { type });
 }
 
+async function switchEngine(engine) {
+    $("#engine").value = engine;
+    $("#engine").dispatchEvent(new Event("change"));
+    await flush();
+}
+
+function pickVoice(id) {
+    $("#voice").value = id;
+    $("#voice").dispatchEvent(new Event("change"));
+}
+
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 beforeEach(() => {
     jest.useFakeTimers();
+    localStorage.clear();
     document.documentElement.innerHTML = html.replace(/<script[\s\S]*?<\/script>/g, "");
 
     routes = {
         [`${API}/health`]: () => jsonResponse({ status: "healthy", warnings: null }),
-        [`${API}/voices?engine=gtts`]: () => jsonResponse({ voices: [{ id: "en", name: "English" }, { id: "fr", name: "French" }] }),
-        [`${API}/voices?engine=system`]: () => jsonResponse({ voices: [] }),
+        [`${API}/voices?engine=gtts`]: () => jsonResponse({ voices: GTTS_VOICES }),
+        [`${API}/voices?engine=system`]: () => jsonResponse({ voices: SYSTEM_VOICES }),
+        [`${API}/jobs`]: () => jsonResponse({ jobs: [] }),
     };
     global.fetch = jest.fn((url) => {
         const handler = routes[url];
@@ -180,16 +208,68 @@ describe("settings", () => {
         expect($("#speedValue").textContent).toBe("1.5x");
     });
 
-    test("voices load from the API", async () => {
+    test("voices load from the API with English selected", async () => {
         await app.loadVoices();
-        expect($$("#voice option").map((o) => [o.value, o.textContent]))
-            .toEqual([["en", "English"], ["fr", "French"]]);
+        expect($$("#voice option").map((o) => o.textContent)).toEqual(["English (Google TTS)", "Spanish", "French"]);
+        expect($("#voice").value).toBe("en");
     });
 
-    test("changing engine reloads voices, falling back to defaults when the API lists none", async () => {
-        $("#engine").value = "system";
-        $("#engine").dispatchEvent(new Event("change"));
-        await flush();
+    test("offline engine defaults to English, not the alphabetically first voice", async () => {
+        await app.loadVoices();
+        await switchEngine("system");
+        expect($("#voice").value).toBe("gmw/en-us");
+    });
+
+    test("switching engine keeps the language the user picked", async () => {
+        await app.loadVoices();
+        pickVoice("fr");
+        await switchEngine("system");
+        expect($("#voice").value).toBe("roa/fr");       // French, not Afrikaans or English
+
+        await switchEngine("gtts");
+        expect($("#voice").value).toBe("fr");           // and back again
+    });
+
+    test("prefers the exact language variant when switching back", async () => {
+        await switchEngine("system");
+        pickVoice("roa/fr-be");
+        await switchEngine("gtts");
+        expect($("#voice").value).toBe("fr");
+        await switchEngine("system");
+        expect($("#voice").value).toBe("roa/fr-be");    // remembered pick for this engine
+    });
+
+    test("a remembered voice from another language doesn't override the current language", async () => {
+        await switchEngine("system");
+        pickVoice("gmw/en");                            // English (GB) on system
+        await switchEngine("gtts");
+        pickVoice("es");                                // now Spanish
+        await switchEngine("system");
+        // The remembered GB pick is English but the current language is Spanish, and this
+        // engine has no Spanish voice - so it uses the engine's default (US English)
+        expect($("#voice").value).toBe("gmw/en-us");
+    });
+
+    test("language choice survives a page reload", async () => {
+        await app.loadVoices();
+        pickVoice("es");
+        jest.isolateModules(() => { app = require("../frontend/app.js"); });
+        await app.loadVoices();
+        expect($("#voice").value).toBe("es");
+    });
+
+    test("voices without a lang tag are matched by name", async () => {
+        routes[`${API}/voices?engine=system`] = () => jsonResponse({ voices: [
+            { id: "TTS_DE", name: "Microsoft Hedda - German" },
+            { id: "TTS_EN", name: "Microsoft David - English (United States)" },
+        ] });
+        await switchEngine("system");
+        expect($("#voice").value).toBe("TTS_EN");
+    });
+
+    test("falls back to defaults when the API lists no voices", async () => {
+        routes[`${API}/voices?engine=system`] = () => jsonResponse({ voices: [] });
+        await switchEngine("system");
         expect($$("#voice option").map((o) => o.value)).toEqual(["default"]);
     });
 
@@ -202,7 +282,34 @@ describe("settings", () => {
     test("voice list still usable when the API is down", async () => {
         routes[`${API}/voices?engine=gtts`] = () => Promise.reject(new Error("offline"));
         await app.loadVoices();
-        expect($("#voice option").textContent).toBe("English (Default)");
+        expect($("#voice").value).toBe("en");
+    });
+
+    test("works when browser storage is blocked", async () => {
+        jest.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+        jest.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+        await app.loadVoices();
+        pickVoice("fr");
+        expect($("#voice").value).toBe("fr");
+    });
+});
+
+describe("async info card", () => {
+    test("the i button reveals and hides a plain-language explanation", () => {
+        const btn = $("#asyncInfoBtn");
+        const card = $("#asyncInfo");
+        expect(card.hidden).toBe(true);
+        expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+        btn.click();
+        expect(card.hidden).toBe(false);
+        expect(btn.getAttribute("aria-expanded")).toBe("true");
+        expect(card.textContent).toMatch(/Asynchronous \(recommended\)/);
+        expect(card.textContent).toMatch(/Synchronous:/);
+        expect(card.textContent).toMatch(/Jobs/);
+
+        btn.click();
+        expect(card.hidden).toBe(true);
     });
 });
 
@@ -231,9 +338,8 @@ describe("API status banner", () => {
 describe("converting", () => {
     test("single file posts to /convert with the chosen settings", async () => {
         routes[`${API}/convert`] = () => jsonResponse({ job_id: "j1", status: "queued" }, 202);
-        routes[`${API}/jobs/j1`] = () => jsonResponse({ filename: "a.txt", status: "queued", created_at: "2026-01-01T00:00:00" });
         await app.loadVoices();
-        $("#voice").value = "fr";
+        pickVoice("fr");
         $("#speed").value = "1.3";
         app.handleFiles([file("a.txt")]);
 
@@ -246,30 +352,41 @@ describe("converting", () => {
         expect(opts.body.get("voice")).toBe("fr");
         expect(opts.body.get("speed")).toBe("1.3");
         expect(opts.body.get("async")).toBe("true");
-        expect(opts.body.getAll("files").map((f) => f.name)).toEqual(["a.txt"]);
+        // /api/convert reads request.files["file"] (not "files")
+        expect(opts.body.getAll("file").map((f) => f.name)).toEqual(["a.txt"]);
+        expect(opts.body.has("files")).toBe(false);
 
         expect($("#alert").textContent).toBe("1 file(s) queued for conversion");
         expect($$(".file-item")).toHaveLength(0);
-        // Async mode jumps straight to the Jobs tab
         expect($("#jobs-tab").classList.contains("active")).toBe(true);
-        expect(app.getState().jobs).toEqual(["j1"]);
+        expect(fetch).toHaveBeenCalledWith(`${API}/jobs`);
     });
 
     test("several files go to /batch", async () => {
         routes[`${API}/batch`] = () => jsonResponse({ job_ids: ["a", "b"], job_count: 2 }, 202);
-        routes[`${API}/jobs/a`] = routes[`${API}/jobs/b`] = () => jsonResponse({ filename: "x", status: "queued", created_at: "2026-01-01" });
         app.handleFiles([file("a.txt"), file("b.md")]);
         await app.convertFiles();
-        expect(fetch.mock.calls.some(([u]) => u === `${API}/batch`)).toBe(true);
-        expect(app.getState().jobs).toEqual(["a", "b"]);
+        const [, opts] = fetch.mock.calls.find(([u]) => u === `${API}/batch`);
+        expect(opts.body.getAll("files").map((f) => f.name)).toEqual(["a.txt", "b.md"]);
+        expect($("#alert").textContent).toBe("2 file(s) queued for conversion");
     });
 
-    test("sync mode stays on the Convert tab", async () => {
-        routes[`${API}/convert`] = () => jsonResponse({ job_id: "s1", status: "completed" });
+    test("sync mode says the page is working, then shows the finished job", async () => {
+        let resolve;
+        routes[`${API}/convert`] = () => new Promise((r) => { resolve = r; });
         $("#async").checked = false;
         app.handleFiles([file("a.txt")]);
-        await app.convertFiles();
-        expect($("#convert-tab").classList.contains("active")).toBe(true);
+
+        const pending = app.convertFiles();
+        await flush();
+        expect($("#convertBtn").textContent).toMatch(/Converting/);
+        expect($("#convertBtn").disabled).toBe(true);
+
+        resolve({ ok: true, status: 200, json: () => Promise.resolve({ job_id: "s1", status: "completed" }) });
+        await pending;
+        expect($("#convertBtn").textContent).toBe("Convert");
+        expect($("#alert").textContent).toMatch(/Conversion finished/);
+        expect($("#jobs-tab").classList.contains("active")).toBe(true);
     });
 
     test("server error shows the message and lets the user retry", async () => {
@@ -293,7 +410,7 @@ describe("converting", () => {
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
         expect($("#alert").textContent).toContain("Connection error: Failed to fetch");
-        expect($("#alert").textContent).toContain("python run.py");
+        expect($("#alert").textContent).toContain("./start.sh");
         expect($("#convertBtn").disabled).toBe(false);
     });
 
@@ -303,59 +420,151 @@ describe("converting", () => {
     });
 });
 
+describe("frontend/backend contract", () => {
+    test("upload field names match what the Flask endpoints read", () => {
+        const backend = fs.readFileSync(path.join(__dirname, "../backend/app.py"), "utf8");
+        const fieldFor = (route) => {
+            const block = backend.split(`@app.route("/api/${route}"`)[1].split("@app.route")[0];
+            return block.match(/if "(\w+)" not in request\.files/)[1];
+        };
+        expect(fieldFor("convert")).toBe("file");
+        expect(fieldFor("batch")).toBe("files");
+    });
+});
+
 describe("jobs tab", () => {
-    beforeEach(() => {
-        routes[`${API}/jobs/done`] = () => jsonResponse({ filename: "report.pdf", status: "completed", started_at: "2026-01-01T10:00:00" });
-        routes[`${API}/jobs/busy`] = () => jsonResponse({ filename: "book.epub", status: "processing", created_at: "2026-01-01T10:01:00" });
-        routes[`${API}/jobs/bad`] = () => jsonResponse({ filename: "<b>x</b>.txt", status: "failed", error: "No readable <text>", created_at: "2026-01-01" });
+    const JOBS = [
+        { job_id: "busy", filename: "book.epub", status: "processing", stage: "synthesizing",
+          elapsed_seconds: 30, estimated_seconds: 120, created_at: "2026-01-02T10:01:00" },
+        { job_id: "done", filename: "report.pdf", status: "completed", duration_seconds: 75,
+          created_at: "2026-01-02T10:00:00" },
+        { job_id: "bad", filename: "<b>x</b>.txt", status: "failed", error: "No readable <text>",
+          created_at: "2026-01-01T09:00:00" },
+        { job_id: "waiting", filename: "old.docx", status: "queued", resumed: true,
+          created_at: "2026-01-01T08:00:00" },
+    ];
+
+    async function openJobsTab(jobs = JOBS) {
+        routes[`${API}/jobs`] = () => jsonResponse({ jobs });
+        $('[data-tab="jobs"]').click();
+        await flush();
+    }
+
+    test("shows every job the server has, including earlier sessions", async () => {
+        await openJobsTab();
+        expect($$(".job-name").map((el) => el.textContent)).toEqual(["book.epub", "report.pdf", "<b>x</b>.txt", "old.docx"]);
+        expect($$(".job-status").map((el) => el.textContent)).toEqual(["PROCESSING", "COMPLETED", "FAILED", "QUEUED"]);
     });
 
-    test("shows every job, not just the last one", async () => {
-        app.setJobs(["done", "busy", "bad"]);
-        await app.refreshJobs();
-        expect($$(".job-name").map((el) => el.textContent)).toEqual(["report.pdf", "book.epub", "<b>x</b>.txt"]);
-        expect($$(".job-status").map((el) => el.textContent)).toEqual(["COMPLETED", "PROCESSING", "FAILED"]);
+    test("running jobs show an ETA and a bar that reflects progress", async () => {
+        await openJobsTab();
+        const card = $("#job-busy");
+        expect(card.querySelector(".progress-bar").style.width).toBe("25%");   // 30 of 120 s
+        expect(card.querySelector(".job-eta").textContent).toBe("Converting text to speech - about 1 min 30 s left");
+        expect(card.querySelector("[role=progressbar]").getAttribute("aria-valuenow")).toBe("25");
     });
 
-    test("progress bars reflect status", async () => {
-        app.setJobs(["done", "busy", "bad"]);
-        await app.refreshJobs();
-        expect($$(".progress-bar").map((el) => el.style.width)).toEqual(["100%", "50%", "0%"]);
+    test("finished, failed and queued jobs", async () => {
+        await openJobsTab();
+        expect($("#job-done .progress-bar").style.width).toBe("100%");
+        expect($("#job-done .job-eta").textContent).toBe("Done in 1 min 15 s");
+        expect($("#job-bad .progress-bar").style.width).toBe("0%");
+        expect($("#job-waiting .job-eta").textContent).toMatch(/Resumed after restart/);
     });
 
-    test("completed jobs have a working Download button", async () => {
-        app.setJobs(["done", "busy"]);
-        await app.refreshJobs();
+    test("progress bar moves as the job runs and refreshes itself", async () => {
+        await openJobsTab();
+        expect($("#job-busy .progress-bar").style.width).toBe("25%");
+
+        routes[`${API}/jobs`] = () => jsonResponse({ jobs: [{ ...JOBS[0], elapsed_seconds: 90 }] });
+        jest.advanceTimersByTime(app.JOBS_POLL_MS);
+        await flush();
+        expect($("#job-busy .progress-bar").style.width).toBe("75%");
+        expect($("#job-busy .job-eta").textContent).toMatch(/about 30 s left/);
+    });
+
+    test("polling stops when everything is finished or the tab is closed", async () => {
+        await openJobsTab([JOBS[1]]);
+        expect(app.getState().polling).toBe(false);          // nothing active
+
+        await openJobsTab();
+        expect(app.getState().polling).toBe(true);
+        $('[data-tab="convert"]').click();
+        expect(app.getState().polling).toBe(false);
+    });
+
+    test("download button fetches the audio", async () => {
+        await openJobsTab();
         const buttons = $$("[data-download-job]");
         expect(buttons).toHaveLength(1);
         buttons[0].click();
         expect(window.open).toHaveBeenCalledWith(`${API}/download/done`, "_blank");
     });
 
-    test("failed jobs show their error safely as text", async () => {
-        app.setJobs(["bad"]);
-        await app.refreshJobs();
+    test("names and errors are shown safely as text", async () => {
+        await openJobsTab();
         expect($(".job-item b")).toBeNull();
-        expect($(".job-item").textContent).toContain("No readable <text>");
+        expect($("#job-bad").textContent).toContain("No readable <text>");
     });
 
-    test("one job failing to load doesn't hide the others", async () => {
-        app.setJobs(["done", "missing", "busy"]);
+    test("empty and unreachable states", async () => {
+        await openJobsTab([]);
+        expect($("#jobsList").textContent).toContain("No jobs yet");
+
+        routes[`${API}/jobs`] = () => Promise.reject(new Error("offline"));
         await app.refreshJobs();
-        expect($$(".job-name").map((el) => el.textContent)).toEqual(["report.pdf", "book.epub"]);
+        expect($("#jobsList").textContent).toContain("Couldn't load jobs");
     });
 
-    test("switching to the Jobs tab refreshes the list", async () => {
-        app.setJobs(["done"]);
-        $('[data-tab="jobs"]').click();
-        await flush();
+    test("switching tabs", async () => {
+        await openJobsTab();
         expect($("#jobs-tab").classList.contains("active")).toBe(true);
         expect($('[data-tab="jobs"]').classList.contains("active")).toBe(true);
-        expect($(".job-name").textContent).toBe("report.pdf");
-
         $('[data-tab="convert"]').click();
         expect($("#convert-tab").classList.contains("active")).toBe(true);
         expect($("#jobs-tab").classList.contains("active")).toBe(false);
+    });
+});
+
+describe("progress maths", () => {
+    test.each([
+        [{ status: "processing", elapsed_seconds: 1 }, 5, "Reading document…"],
+        [{ status: "processing", elapsed_seconds: 0, estimated_seconds: 100, stage: "synthesizing" }, 5, /about 1 min 40 s left/],
+        [{ status: "processing", elapsed_seconds: 500, estimated_seconds: 100, stage: "finishing_audio" }, 95, "Finishing audio - almost done"],
+        [{ status: "queued" }, 0, "Waiting in queue…"],
+        [{ status: "completed" }, 100, "Done"],
+    ])("%o", (job, percent, text) => {
+        const result = app.jobProgress(job);
+        expect(result.percent).toBe(percent);
+        if (text instanceof RegExp) expect(result.text).toMatch(text);
+        else expect(result.text).toBe(text);
+    });
+
+    test.each([[0, "0 s"], [59.4, "59 s"], [60, "1 min"], [125, "2 min 5 s"]])("formatDuration(%p)", (s, out) => {
+        expect(app.formatDuration(s)).toBe(out);
+    });
+});
+
+describe("API address", () => {
+    test("uses the API port from config.js", async () => {
+        window.DTS_CONFIG = { apiPort: 5001 };
+        try {
+            jest.isolateModules(() => {
+                app = require("../frontend/app.js");
+            });
+            await app.loadVoices();
+            expect(fetch).toHaveBeenCalledWith("http://localhost:5001/api/voices?engine=gtts");
+        } finally {
+            delete window.DTS_CONFIG;
+        }
+    });
+
+    test("uses the host the page was served from", () => {
+        // jsdom serves the test page from http://localhost/
+        expect(fetch).not.toHaveBeenCalled();
+        return app.loadVoices().then(() => {
+            expect(fetch).toHaveBeenCalledWith(`http://${window.location.hostname}:5000/api/voices?engine=gtts`);
+        });
     });
 });
 
