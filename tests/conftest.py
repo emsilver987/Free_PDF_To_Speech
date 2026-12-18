@@ -1,10 +1,16 @@
 """Shared fixtures: sample documents of every supported type, built on the fly"""
 
 import io
+import os
+import tempfile
 import wave
 import zipfile
 
 import pytest
+
+# app.py resumes unfinished jobs from its jobs folder on import. Point it at a
+# throwaway folder so the tests never process (or modify) the user's real jobs/.
+os.environ["JOBS_DIR"] = tempfile.mkdtemp(prefix="dts-test-jobs-")
 
 
 @pytest.fixture

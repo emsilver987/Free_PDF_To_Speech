@@ -33,6 +33,13 @@ class AudioProcessor:
         # Detect format from file extension
         file_format = audio_path.suffix.lstrip(".").lower()
         
+        # pydub needs ffmpeg for anything but WAV-to-WAV; without it, keep the audio
+        # exactly as the synthesizer produced it rather than failing the whole job
+        if not FFMPEG_AVAILABLE and not (file_format == "wav" and format == "wav"):
+            logger.warning("ffmpeg not installed - keeping audio as generated "
+                           "(no speed or volume adjustment)")
+            return str(audio_path)
+        
         try:
             # Load audio
             sound = AudioSegment.from_file(str(audio_path), format=file_format)

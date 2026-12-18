@@ -9,6 +9,36 @@ import uuid
 logger = logging.getLogger(__name__)
 
 
+def _voice_languages(voice):
+    """Normalised language tags of a pyttsx3 voice (espeak may return bytes like b'\\x05en-us')"""
+    langs = []
+    for lang in getattr(voice, "languages", None) or []:
+        if isinstance(lang, bytes):
+            lang = lang.decode("utf-8", "ignore")
+        langs.append("".join(c for c in str(lang) if c.isprintable()).lower().replace("_", "-"))
+    return langs
+
+
+def _english_rank(voice):
+    """0 = US English, 1 = other English, None = not English"""
+    langs = _voice_languages(voice)
+    text = f"{voice.id} {getattr(voice, 'name', '')}".lower().replace("_", "-")
+    english_named = "english" in text
+    if "en-us" in langs or "en-us" in text or (
+            english_named and ("united states" in text or "america" in text)):
+        return 0
+    if any(lang == "en" or lang.startswith("en-") for lang in langs) or english_named:
+        return 1
+    return None
+
+
+def pick_english_voice(voices):
+    """The best English voice from a list of pyttsx3 voices, or None if there is none"""
+    ranked = [(rank, i, v) for i, v in enumerate(voices)
+              if (rank := _english_rank(v)) is not None]
+    return min(ranked)[2] if ranked else None
+
+
 class TTSEngine:
     """Unified interface for multiple TTS engines"""
     
@@ -24,7 +54,7 @@ class TTSEngine:
         """Get available voices for an engine"""
         if engine == "gtts":
             return [
-                {"id": "en", "name": "English (Google TTS)", "lang": "en"},
+                {"id": "en", "name": "English (Google TTS)", "lang": "en", "default": True},
                 {"id": "es", "name": "Spanish", "lang": "es"},
                 {"id": "fr", "name": "French", "lang": "fr"},
                 {"id": "de", "name": "German", "lang": "de"},
@@ -38,8 +68,15 @@ class TTSEngine:
                 engine_obj = pyttsx3.init()
                 voices = engine_obj.getProperty("voices")
                 if voices:
+                    english = pick_english_voice(voices)
                     return [
-                        {"id": v.id, "name": v.name, "gender": getattr(v, "gender", "unknown")}
+                        {
+                            "id": v.id,
+                            "name": v.name,
+                            "lang": (_voice_languages(v) or [""])[0],
+                            "gender": getattr(v, "gender", "unknown"),
+                            "default": v is english,
+                        }
                         for v in voices
                     ]
             except Exception as e:
@@ -47,7 +84,7 @@ class TTSEngine:
             
             # Fallback for system TTS if detection fails
             return [
-                {"id": "default", "name": "System Default Voice"}
+                {"id": "default", "name": "System Default Voice", "default": True}
             ]
         
         return []
@@ -98,8 +135,11 @@ class TTSEngine:
         try:
             engine = pyttsx3.init()
             
-            # Set voice if specified and not "default"
-            if voice and voice != "default":
+            # Use the requested voice; otherwise English (the OS default isn't always English)
+            if not voice or voice == "default":
+                english = pick_english_voice(engine.getProperty("voices") or [])
+                voice = english.id if english else None
+            if voice:
                 try:
                     engine.setProperty("voice", voice)
                 except Exception as e:

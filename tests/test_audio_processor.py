@@ -115,3 +115,17 @@ def test_split_by_chapters(ap, make_wav, monkeypatch):
     paths = ap.split_by_chapters(make_wav(seconds=1.0), [("intro", 0), ("main", 400)])
     assert [Path(p).name for p in paths] == ["00_intro.mp3", "01_main.mp3"]
     assert exported == [("00_intro.mp3", 400, "mp3"), ("01_main.mp3", 600, "mp3")]
+
+
+def test_without_ffmpeg_audio_is_kept_as_generated(ap, tmp_path, monkeypatch):
+    monkeypatch.setattr(ap_module, "FFMPEG_AVAILABLE", False)
+    mp3 = tmp_path / "speech.mp3"
+    mp3.write_bytes(b"not decodable without ffmpeg")
+    assert ap.process_audio(mp3, speed=1.5) == str(mp3)
+    assert mp3.read_bytes() == b"not decodable without ffmpeg"
+
+
+def test_without_ffmpeg_wav_is_still_processed(ap, make_wav, monkeypatch):
+    monkeypatch.setattr(ap_module, "FFMPEG_AVAILABLE", False)
+    out = ap.process_audio(make_wav(), format="wav")
+    assert Path(out).name == "tone_processed.wav"
