@@ -11,9 +11,7 @@ import sys
 # Add backend directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from converters.pdf_processor import PDFProcessor
-from converters.tts_engine import TTSEngine
-from converters.audio_processor import AudioProcessor
+from converters.pipeline import convert_document
 
 logger = logging.getLogger(__name__)
 
@@ -30,17 +28,17 @@ class JobQueue:
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
     
-    def enqueue(self, job_data):
-        """Add job to queue"""
-        job_id = job_data["job_id"]
-        job_file = self.jobs_dir / f"{job_id}.json"
-        
-        # Save job metadata
+    def save_job(self, job_data):
+        """Persist job metadata so it can be looked up by status/download endpoints"""
+        job_file = self.jobs_dir / f"{job_data['job_id']}.json"
         with open(job_file, "w") as f:
             json.dump(job_data, f, indent=2)
-        
-        self.queue.put(job_id)
-        logger.info(f"Queued job: {job_id}")
+    
+    def enqueue(self, job_data):
+        """Add job to queue"""
+        self.save_job(job_data)
+        self.queue.put(job_data["job_id"])
+        logger.info(f"Queued job: {job_data['job_id']}")
     
     def get_job(self, job_id):
         """Get job metadata and status"""
@@ -52,14 +50,11 @@ class JobQueue:
         with open(job_file, "r") as f:
             return json.load(f)
     
-    def _update_job(self, job_id, updates):
+    def update_job(self, job_id, updates):
         """Update job metadata"""
         job_data = self.get_job(job_id)
         job_data.update(updates)
-        
-        job_file = self.jobs_dir / f"{job_id}.json"
-        with open(job_file, "w") as f:
-            json.dump(job_data, f, indent=2)
+        self.save_job(job_data)
     
     def _worker(self):
         """Background worker that processes queued jobs"""
@@ -76,36 +71,21 @@ class JobQueue:
             job_data = self.get_job(job_id)
             
             # Update status
-            self._update_job(job_id, {
+            self.update_job(job_id, {
                 "status": "processing",
                 "started_at": datetime.now().isoformat()
             })
             
-            # Step 1: Extract text
-            logger.info(f"Extracting text from {job_data['filename']}")
-            pdf_processor = PDFProcessor()
-            text = pdf_processor.extract_text(job_data["file_path"])
-            
-            # Step 2: Synthesize speech
-            logger.info(f"Synthesizing speech for job {job_id}")
-            tts = TTSEngine()
-            audio_path = tts.synthesize(
-                text,
+            final_path = convert_document(
+                job_data["file_path"],
                 engine=job_data["engine"],
                 voice=job_data["voice"],
-                output_dir=Path("outputs")
-            )
-            
-            # Step 3: Process audio
-            logger.info(f"Processing audio for job {job_id}")
-            audio_processor = AudioProcessor()
-            final_path = audio_processor.process_audio(
-                audio_path,
-                speed=job_data["speed"]
+                speed=job_data["speed"],
+                output_dir=Path("outputs"),
             )
             
             # Mark complete
-            self._update_job(job_id, {
+            self.update_job(job_id, {
                 "status": "completed",
                 "completed_at": datetime.now().isoformat(),
                 "output_file": str(final_path)
@@ -115,7 +95,7 @@ class JobQueue:
         
         except Exception as e:
             logger.error(f"Job failed: {job_id}: {str(e)}")
-            self._update_job(job_id, {
+            self.update_job(job_id, {
                 "status": "failed",
                 "completed_at": datetime.now().isoformat(),
                 "error": str(e)

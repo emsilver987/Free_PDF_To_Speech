@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PDF to Speech Converter</title>
+    <title>Document to Speech Converter</title>
     <style>
         * {
             margin: 0;
@@ -354,8 +354,8 @@
 </head>
 <body>
     <div class="container">
-        <h1>🎵 PDF to Speech</h1>
-        <p class="subtitle">Convert your PDFs to high-quality audio</p>
+        <h1>🎵 Document to Speech</h1>
+        <p class="subtitle">Convert documents, ebooks, web pages and images to high-quality audio</p>
 
         <div id="apiStatus" style="padding: 12px; border-radius: 6px; margin-bottom: 20px; display: none; text-align: center; font-weight: 500;">
             <span id="apiStatusText"></span>
@@ -372,8 +372,9 @@
         <div class="tab-content active" id="convert-tab">
             <div class="drop-zone" id="dropZone">
                 <div class="drop-zone-icon">📄</div>
-                <p><strong>Drag & drop your PDFs here</strong></p>
+                <p><strong>Drag & drop your files here</strong></p>
                 <p style="font-size: 12px; color: #999;">or click to browse</p>
+                <p style="font-size: 11px; color: #aaa; margin-top: 6px;">PDF, EPUB, MOBI, DOCX, ODT, RTF, TXT, Markdown, HTML, PNG, JPG, TIFF, and more</p>
             </div>
 
             <div class="file-list" id="fileList"></div>
@@ -424,6 +425,14 @@
     <script>
         const API_BASE = "http://localhost:5000/api";
 
+        // Keep in sync with SUPPORTED_EXTENSIONS in backend/converters/document_processor.py
+        const SUPPORTED_EXTENSIONS = [
+            "pdf", "epub", "mobi", "fb2", "xps",
+            "docx", "odt", "rtf",
+            "txt", "md", "markdown", "html", "htm",
+            "png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp"
+        ];
+
         let selectedFiles = [];
         let jobs = [];
 
@@ -444,7 +453,7 @@
         // Setup
         fileInput.type = "file";
         fileInput.multiple = true;
-        fileInput.accept = ".pdf";
+        fileInput.accept = SUPPORTED_EXTENSIONS.map(ext => "." + ext).join(",");
 
         // Event listeners
         dropZone.addEventListener("click", () => fileInput.click());
@@ -492,12 +501,16 @@
         });
 
         function handleFiles(files) {
-            const pdfs = files.filter(f => f.type === "application/pdf");
-            if (pdfs.length === 0) {
-                showAlert("Please select PDF files", "error");
+            const isSupported = f => SUPPORTED_EXTENSIONS.includes(f.name.split(".").pop().toLowerCase());
+            const supported = files.filter(isSupported);
+            const rejected = files.filter(f => !isSupported(f));
+            if (rejected.length > 0) {
+                showAlert(`Skipped unsupported file(s): ${rejected.map(f => f.name).join(", ")}`, "error");
+            }
+            if (supported.length === 0) {
                 return;
             }
-            selectedFiles = [...selectedFiles, ...pdfs];
+            selectedFiles = [...selectedFiles, ...supported];
             updateFileList();
         }
 

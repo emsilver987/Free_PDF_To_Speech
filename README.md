@@ -1,11 +1,11 @@
-# PDF to Speech Converter
+# Document to Speech Converter
 
-Convert PDFs to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, batch processing, and async job management.
+Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, and images to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, batch processing, and async job management.
 
 ## ✨ Features
 
 ### 🖥️ Modern Web UI
-- Drag-and-drop PDF upload
+- Drag-and-drop upload for documents, ebooks, web pages, and images
 - Real-time TTS engine & voice selection
 - Speed control (0.5x - 2.0x)
 - Batch file processing
@@ -14,7 +14,7 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 
 ### 🔌 REST API
 - Single & batch file conversion endpoints
-- Async job queue for large PDFs
+- Async job queue for large documents
 - Voice listing by engine
 - Job status polling
 - Direct audio file downloads
@@ -25,11 +25,15 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 - **System TTS** - Offline, fast, Windows/macOS/Linux compatible
 - **Pluggable architecture** - Ready for ElevenLabs, Coqui, etc.
 
-### 📄 PDF Processing
-- Text extraction with PyMuPDF
-- OCR fallback for scanned documents (Tesseract)
-- Page-by-page extraction
-- Metadata extraction (title, author, page count)
+### 📄 Supported File Types
+
+| Type | Extensions | How text is extracted |
+|------|-----------|-----------------------|
+| PDF & ebooks | `.pdf` `.epub` `.mobi` `.fb2` `.xps` | PyMuPDF, with OCR fallback for scanned/image-only pages |
+| Word & office | `.docx` `.odt` `.rtf` | python-docx / odfpy / striprtf (tables read in place) |
+| Web & Markdown | `.html` `.htm` `.md` `.markdown` | Visible prose only — scripts, styles, navigation, and code blocks are skipped |
+| Plain text | `.txt` | Read directly (UTF-8, falls back to Windows-1252) |
+| Images | `.png` `.jpg` `.jpeg` `.tif` `.tiff` `.bmp` `.gif` `.webp` | Tesseract OCR (multi-page TIFFs supported) — requires Tesseract installed |
 
 ### 🎵 Audio Processing
 - Speed adjustment (0.5x - 2.0x)
@@ -45,7 +49,7 @@ Convert PDFs to high-quality audio with a modern web UI and powerful REST API. S
 ### Prerequisites
 - Python 3.8+
 - FFmpeg (audio processing)
-- Tesseract OCR (for scanned PDFs)
+- Tesseract OCR (for images and scanned PDFs)
 
 ### Installation
 
@@ -59,12 +63,59 @@ chmod +x SETUP.sh
 ./SETUP.sh
 ```
 
+> On Windows, `SETUP.sh` won't run natively — follow the Windows steps in
+> [Virtual Environment](#-virtual-environment) below instead.
+
 The setup script will:
 - ✅ Create a Python virtual environment
 - ✅ Install all dependencies
 - ✅ Create runtime directories (uploads/, outputs/, jobs/)
 - ✅ Check for system dependencies (ffmpeg, tesseract)
 - ✅ Show startup instructions
+
+### 🐍 Virtual Environment
+
+All Python dependencies live in a virtual environment in `venv/`. **Activate it in every
+new terminal** before running the backend or installing packages. Your prompt will show
+`(venv)` when it's active.
+
+**Linux / macOS** (bash or zsh):
+```bash
+python3 -m venv venv          # first time only
+source venv/bin/activate
+pip install -r requirements.txt   # first time, or after requirements.txt changes
+```
+
+**Windows — Command Prompt:**
+```bat
+python -m venv venv
+venv\Scripts\activate.bat
+pip install -r requirements.txt
+```
+
+**Windows — PowerShell:**
+```powershell
+python -m venv venv
+venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+If PowerShell says running scripts is disabled, allow local scripts for your user once,
+then activate again:
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
+**Leaving the environment** (all platforms): `deactivate`
+
+**Moved or renamed the project folder?** A venv stores its absolute path, so after a
+move `pip`, `flask`, and `activate` stop working (errors like
+`cannot execute: required file not found` or `bad interpreter`). Repair it in place
+without deleting anything:
+```bash
+python3 -m venv venv                                   # rewrites activate scripts
+venv/bin/python -m pip install --force-reinstall pip -r requirements.txt
+```
+(On Windows use `python` and `venv\Scripts\python`.)
 
 ### Starting the Application
 
@@ -116,20 +167,9 @@ chmod +x SETUP.sh
 ```
 
 **Windows users:**
-```bash
-# Create venv
-python -m venv venv
-venv\Scripts\Activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Start backend
-python run.py
-
-# In another terminal:
-python -m http.server 8080 --directory frontend
-```
+The `.sh` scripts don't run natively. Activate the venv (see
+[Virtual Environment](#-virtual-environment)) in two terminals, then run
+`python run.py` in one and `python -m http.server 8080 --directory frontend` in the other.
 
 ---
 
@@ -137,7 +177,7 @@ python -m http.server 8080 --directory frontend
 
 ### Web UI
 
-1. **Upload PDFs**: Drag files into the drop zone or click to browse
+1. **Upload files**: Drag documents, ebooks, web pages, or images into the drop zone, or click to browse
 2. **Configure**: Select TTS engine, voice, and playback speed
 3. **Process**: Click "Convert" to start processing
 4. **Monitor**: Check the Jobs tab for real-time status
@@ -147,7 +187,7 @@ python -m http.server 8080 --directory frontend
 
 See [API.md](./API.md) for complete endpoint documentation.
 
-#### Convert a Single PDF
+#### Convert a Single File
 ```bash
 curl -X POST http://localhost:5000/api/convert \
   -F "file=@document.pdf" \
@@ -160,8 +200,9 @@ curl -X POST http://localhost:5000/api/convert \
 #### Batch Processing
 ```bash
 curl -X POST http://localhost:5000/api/batch \
-  -F "files=@doc1.pdf" \
-  -F "files=@doc2.pdf" \
+  -F "files=@report.pdf" \
+  -F "files=@notes.md" \
+  -F "files=@scan.png" \
   -F "engine=gtts" \
   -F "speed=1.0"
 ```
@@ -180,7 +221,9 @@ curl http://localhost:5000/api/jobs/{job_id}
 ├── backend/                          # Flask API server
 │   ├── app.py                       # Main API application
 │   ├── converters/
-│   │   ├── pdf_processor.py        # PDF extraction + OCR
+│   │   ├── document_processor.py   # Picks an extractor per file type
+│   │   ├── pdf_processor.py        # PDF/ebook extraction + OCR
+│   │   ├── pipeline.py             # Extract → speak → post-process
 │   │   ├── tts_engine.py           # TTS abstraction layer
 │   │   └── audio_processor.py      # Speed, volume, format conversion
 │   └── tasks/
@@ -189,7 +232,7 @@ curl http://localhost:5000/api/jobs/{job_id}
 │   └── index.html                  # Modern web UI (no build required)
 ├── examples/                        # Integration examples & scripts
 ├── legacy/                          # Original simple scripts
-├── uploads/                         # Temporary PDF uploads
+├── uploads/                         # Temporary uploads
 ├── outputs/                         # Generated audio files
 ├── jobs/                            # Job metadata & history
 ├── requirements.txt                # Python dependencies
@@ -230,10 +273,9 @@ export MAX_FILE_SIZE=100  # MB
 ## 🐛 Troubleshooting
 
 ### Module Import Errors
+Make sure the virtual environment is activated (see
+[Virtual Environment](#-virtual-environment)), then reinstall dependencies:
 ```bash
-# Ensure virtual environment is activated
-source venv/bin/activate
-# Reinstall dependencies
 pip install -r requirements.txt
 ```
 
@@ -248,7 +290,7 @@ sudo apt install ffmpeg
 # Windows: Download from https://ffmpeg.org/download.html
 ```
 
-### "Tesseract not found" (OCR)
+### "Tesseract not found" (images / OCR)
 ```bash
 # macOS
 brew install tesseract
@@ -363,7 +405,9 @@ MIT License - See [LICENSE](./LICENSE) file
 ## 🙏 Credits
 
 Built on top of:
-- [PyMuPDF](https://pymupdf.readthedocs.io/) - PDF processing
+- [PyMuPDF](https://pymupdf.readthedocs.io/) - PDF & ebook processing
+- [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/) & [Python-Markdown](https://python-markdown.github.io/) - HTML/Markdown text
+- [python-docx](https://python-docx.readthedocs.io/), [odfpy](https://github.com/eea/odfpy), [striprtf](https://github.com/joshy/striprtf) - Office documents
 - [gTTS](https://gtts.readthedocs.io/) - Google Text-to-Speech
 - [pyttsx3](https://pyttsx3.readthedocs.io/) - Offline TTS
 - [pydub](https://github.com/jiaaro/pydub) - Audio processing

@@ -6,3 +6,8 @@ pydub==0.25.1
 pyttsx3==2.99
 Flask==3.0.0
 Flask-CORS==4.0.0
+beautifulsoup4==4.12.3
+Markdown==3.7
+python-docx==1.1.2
+striprtf==0.0.26
+odfpy==1.4.1

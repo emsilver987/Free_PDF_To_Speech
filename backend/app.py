@@ -1,6 +1,6 @@
 """
-PDF-to-Speech REST API
-Handles PDF conversion with configurable TTS engines and audio processing
+Document-to-Speech REST API
+Handles document conversion with configurable TTS engines and audio processing
 """
 
 from flask import Flask, request, jsonify, send_file
@@ -20,9 +20,9 @@ from pathlib import Path
 # Add backend directory to path for imports
 sys.path.insert(0, str(Path(__file__).parent))
 
-from converters.pdf_processor import PDFProcessor
+from converters.document_processor import DocumentProcessor, SUPPORTED_EXTENSIONS
+from converters.pipeline import convert_document
 from converters.tts_engine import TTSEngine
-from converters.audio_processor import AudioProcessor
 from tasks.job_queue import JobQueue
 
 # Setup
@@ -35,7 +35,7 @@ UPLOAD_FOLDER = Path("uploads")
 OUTPUT_FOLDER = Path("outputs")
 JOBS_FOLDER = Path("jobs")
 MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
-ALLOWED_EXTENSIONS = {"pdf"}
+ALLOWED_EXTENSIONS = SUPPORTED_EXTENSIONS
 
 for folder in [UPLOAD_FOLDER, OUTPUT_FOLDER, JOBS_FOLDER]:
     folder.mkdir(exist_ok=True)
@@ -45,6 +45,10 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE
 
 # Initialize job queue
 job_queue = JobQueue(JOBS_FOLDER)
+
+UNSUPPORTED_TYPE_MESSAGE = (
+    "Unsupported file type. Supported: " + ", ".join(sorted(SUPPORTED_EXTENSIONS))
+)
 
 
 @app.route("/api/health", methods=["GET"])
@@ -59,7 +63,7 @@ def health():
     if not ffmpeg_available:
         warnings.append("ffmpeg not installed - speed adjustment disabled")
     if not tesseract_available:
-        warnings.append("tesseract not installed - OCR for scanned PDFs disabled")
+        warnings.append("tesseract not installed - image files and OCR for scanned PDFs disabled")
     
     return jsonify({
         "status": "healthy",
@@ -68,7 +72,8 @@ def health():
             "ffmpeg": ffmpeg_available,
             "tesseract": tesseract_available
         },
-        "warnings": warnings if warnings else None
+        "warnings": warnings if warnings else None,
+        "supported_formats": sorted(SUPPORTED_EXTENSIONS)
     })
 
 
@@ -89,12 +94,12 @@ def list_voices():
 
 
 @app.route("/api/convert", methods=["POST"])
-def convert_pdf():
+def convert_document_endpoint():
     """
     Main conversion endpoint
     
     Form data:
-    - file: PDF file (required)
+    - file: Document file (required) - PDF, EPUB, MOBI, DOCX, ODT, RTF, TXT, MD, HTML, or image
     - engine: TTS engine (gtts, elevenlabs, coqui, system) - default: gtts
     - voice: Voice ID - optional
     - speed: Speech speed 0.5-2.0 - default: 1.0
@@ -107,7 +112,7 @@ def convert_pdf():
     
     file = request.files["file"]
     if file.filename == "" or not allowed_file(file.filename):
-        return jsonify({"error": "Invalid file type (must be PDF)"}), 400
+        return jsonify({"error": UNSUPPORTED_TYPE_MESSAGE}), 400
     
     # Parse parameters
     engine = request.form.get("engine", "gtts")
@@ -150,12 +155,16 @@ def convert_pdf():
             "message": "Conversion queued. Check status with /api/jobs/{job_id}"
         }), 202
     else:
-        # Synchronous processing
+        # Synchronous processing - still saved to the job store so
+        # /api/jobs/<id> and the returned download_url work
+        job_queue.save_job(job_data)
         try:
             output_path = process_conversion(job_data)
-            job_data["status"] = "completed"
-            job_data["completed_at"] = datetime.now().isoformat()
-            job_data["output_file"] = str(output_path)
+            job_queue.update_job(job_id, {
+                "status": "completed",
+                "completed_at": datetime.now().isoformat(),
+                "output_file": str(output_path)
+            })
             
             return jsonify({
                 "job_id": job_id,
@@ -164,8 +173,11 @@ def convert_pdf():
                 "download_url": f"/api/download/{job_id}"
             }), 200
         except Exception as e:
-            job_data["status"] = "failed"
-            job_data["error"] = str(e)
+            job_queue.update_job(job_id, {
+                "status": "failed",
+                "completed_at": datetime.now().isoformat(),
+                "error": str(e)
+            })
             logger.error(f"Conversion failed for job {job_id}: {str(e)}")
             return jsonify({"error": str(e)}), 500
 
@@ -248,7 +260,8 @@ def download_file(job_id):
         if job_data["status"] != "completed":
             return jsonify({"error": "Conversion not completed"}), 400
         
-        output_path = Path(job_data["output_file"])
+        # Absolute path: Flask resolves relative paths against backend/, not the working dir
+        output_path = Path(job_data["output_file"]).resolve()
         if not output_path.exists():
             return jsonify({"error": "File not found"}), 404
         
@@ -260,41 +273,23 @@ def download_file(job_id):
 
 
 def process_conversion(job_data):
-    """Execute the PDF-to-speech conversion"""
-    job_data["status"] = "processing"
-    job_data["started_at"] = datetime.now().isoformat()
-    
-    try:
-        # Step 1: Extract text from PDF
-        pdf_processor = PDFProcessor()
-        text = pdf_processor.extract_text(job_data["file_path"])
-        
-        # Step 2: Generate speech
-        tts = TTSEngine()
-        audio_path = tts.synthesize(
-            text,
-            engine=job_data["engine"],
-            voice=job_data["voice"],
-            output_dir=OUTPUT_FOLDER
-        )
-        
-        # Step 3: Process audio
-        audio_processor = AudioProcessor()
-        final_path = audio_processor.process_audio(
-            audio_path,
-            speed=job_data["speed"]
-        )
-        
-        return final_path
-    except Exception as e:
-        job_data["status"] = "failed"
-        job_data["error"] = str(e)
-        raise
+    """Execute the document-to-speech conversion"""
+    job_queue.update_job(job_data["job_id"], {
+        "status": "processing",
+        "started_at": datetime.now().isoformat()
+    })
+    return convert_document(
+        job_data["file_path"],
+        engine=job_data["engine"],
+        voice=job_data["voice"],
+        speed=job_data["speed"],
+        output_dir=OUTPUT_FOLDER
+    )
 
 
 def allowed_file(filename):
     """Check if file is allowed"""
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+    return DocumentProcessor.is_supported(filename)
 
 
 if __name__ == "__main__":
