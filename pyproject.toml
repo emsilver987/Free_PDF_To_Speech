@@ -1,6 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "document-to-speech"
+version = "0.2.0"
+description = "Convert PDFs, ebooks, Office documents, web pages, Markdown, text and images to audio."
+readme = "README.md"
+# pydub needs the `audioop` module, which Python 3.13 removed.
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "Flask==3.0.0",             # REST API
+    "Flask-Cors==4.0.0",        # the web UI is served from a different port than the API
+    "gTTS==2.5.4",              # Google text-to-speech engine
+    "pyttsx3==2.99",            # system (offline) text-to-speech engine
+    "pydub==0.25.1",            # speed / volume adjustment and MP3 export (needs ffmpeg)
+    "PyMuPDF==1.26.4",          # PDF, EPUB, MOBI, FB2, XPS text extraction
+    "pytesseract==0.3.13",      # OCR for images and scanned pages (needs tesseract)
+    "Pillow==11.3.0",           # image handling for OCR
+    "python-docx==1.1.2",       # .docx
+    "odfpy==1.4.1",             # .odt
+    "striprtf==0.0.26",         # .rtf
+    "beautifulsoup4==4.12.3",   # HTML text extraction
+    "Markdown==3.7",            # Markdown -> HTML -> text
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.4",
+    "pytest-cov==6.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["backend"]
+pythonpath = ["."]
 addopts = "--cov --cov-report=term-missing"
 filterwarnings = [
     # Noise from third-party libraries, not from this project

@@ -19,14 +19,19 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Check Python
+# Check Python: 3.10 - 3.12 (pydub needs the `audioop` module, removed in Python 3.13)
 if ! command -v python3 &> /dev/null; then
     echo -e "${RED}❌ Python 3 not found${NC}"
-    echo "   Please install Python 3.8 or higher"
+    echo "   Please install Python 3.10, 3.11 or 3.12"
     exit 1
 fi
 
 PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
+if ! python3 -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)'; then
+    echo -e "${RED}❌ Python $PYTHON_VERSION is not supported${NC}"
+    echo "   Document to Speech needs Python 3.10, 3.11 or 3.12 (3.13+ removed a module pydub needs)."
+    exit 1
+fi
 echo -e "${GREEN}✅ Python${NC} $PYTHON_VERSION"
 
 # --- System tools ----------------------------------------------------------------
@@ -176,9 +181,9 @@ fi
 echo -e "${BLUE}🔄 Activating virtual environment...${NC}"
 source venv/bin/activate
 
-# Install/upgrade dependencies (dev file includes runtime deps + test tools)
+# Install/upgrade dependencies from pyproject.toml (runtime deps + the "dev" test tools)
 echo -e "${BLUE}📚 Installing Python dependencies...${NC}"
-pip install -q -r requirements-dev.txt
+pip install -q -e ".[dev]"
 
 # Frontend test tools (Jest) - needs Node.js
 if command -v npm >/dev/null 2>&1; then
@@ -194,8 +199,60 @@ if [ -d .git ]; then
     echo -e "${GREEN}✅ Pre-commit hook${NC} enabled (tests + coverage run on every commit)"
 fi
 
-# Job storage (each job keeps its document + audio in jobs/<id>/)
-mkdir -p jobs
+# --- Settings (.env) ---------------------------------------------------------------
+# Every setting the program reads lives in .env (see backend/config.py). A new .env gets
+# the defaults below; an existing one is never overwritten - settings it is missing (for
+# example ones added by an update) are appended with their defaults. Edit .env to override.
+ENV_DEFAULTS_TEXT=$(cat <<'ENV_DEFAULTS'
+# Network
+HOST=0.0.0.0
+BACKEND_PORT=5000
+FRONTEND_PORT=8080
+# Where each job keeps its document and audio (relative to the project folder)
+JOBS_DIR=jobs
+# Logging: DEBUG, INFO, WARNING, ERROR or CRITICAL. LOG_FILE empty = console only
+LOG_LEVEL=INFO
+LOG_FILE=logs/document_to_speech.log
+# Upload limit (MB per request)
+MAX_UPLOAD_MB=100
+# Conversion defaults and limits
+DEFAULT_ENGINE=gtts
+SPEED_MIN=0.5
+SPEED_MAX=2.0
+DEFAULT_SPEED=1.0
+# Text goes to the TTS engine in pieces of this many characters
+TTS_CHUNK_CHARS=1000
+# A piece that fails (rate limit, network) is retried this many times, waiting
+# BASE, 2x BASE, 4x BASE ... seconds (at most MAX) between tries
+TTS_MAX_RETRIES=5
+TTS_BACKOFF_BASE_SECONDS=2
+TTS_BACKOFF_MAX_SECONDS=60
+# Audio and OCR
+OCR_SCALE=1.7
+TARGET_LOUDNESS_DBFS=-20
+SYSTEM_TTS_RATE=150
+SYSTEM_TTS_VOLUME=0.9
+ENV_DEFAULTS
+)
+
+if [ ! -f .env ]; then
+    printf '%s\n' "$ENV_DEFAULTS_TEXT" > .env
+    echo -e "${GREEN}✅ Settings${NC} written to .env with the defaults (edit it to override)"
+else
+    added=0
+    while IFS= read -r line; do
+        case "$line" in ''|'#'*) continue ;; esac
+        if ! grep -q "^${line%%=*}=" .env; then
+            printf '%s\n' "$line" >> .env
+            added=$((added + 1))
+        fi
+    done <<< "$ENV_DEFAULTS_TEXT"
+    if [ "$added" -gt 0 ]; then
+        echo -e "${GREEN}✅ Settings${NC}: added $added missing default(s) to your existing .env"
+    else
+        echo -e "${GREEN}✅ Settings${NC} (.env) already up to date"
+    fi
+fi
 
 echo ""
 echo -e "${GREEN}✅ Setup complete!${NC}"

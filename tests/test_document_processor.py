@@ -3,8 +3,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from converters import document_processor as dp_module
-from converters.document_processor import (
+from backend.converters import document_processor as dp_module
+from backend.converters.document_processor import (
     SUPPORTED_EXTENSIONS,
     DocumentProcessor,
     UnsupportedFormatError,

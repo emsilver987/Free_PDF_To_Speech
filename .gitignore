@@ -34,9 +34,8 @@ wheels/
 .DS_Store
 
 # Project specific
-uploads/
-outputs/
 jobs/
+logs/
 *.pdf
 *.mp3
 *.wav
@@ -57,9 +56,6 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
-
-# Legacy
-legacy/
 
 # Frontend tests
 node_modules/
