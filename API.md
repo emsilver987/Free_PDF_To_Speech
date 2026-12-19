@@ -131,6 +131,8 @@ hand no longer counts either.
   "stage": "synthesizing",
   "chunks_done": 3,
   "chunks_total": 12,
+  "resumed_parts": 0,
+  "chars_resumed": 0,
   "notice": "Google TTS (Online, High Quality) is rate limiting requests - retrying in 8 s (retry 2 of 5)",
   "text_chars": 11840,
   "estimated_seconds": 74.2,
@@ -148,6 +150,9 @@ hand no longer counts either.
 - `status`: `queued`, `processing`, `completed` or `failed` (`error` says why).
 - `stage` (while processing): `extracting`, `synthesizing`, `finishing_audio`.
 - `chunks_done` / `chunks_total`: progress through the text pieces while synthesizing.
+- `resumed_parts` / `chars_resumed`: parts (and their characters) that an earlier run of this
+  same job had already finished and this run reused instead of synthesizing again, after a
+  failure or a server restart. `0` for a job that started from scratch.
 - `notice`: set only while a piece is being retried after a rate limit or network error;
   cleared as soon as it goes through.
 - `estimated_seconds` is the estimated total time; after the first chunk it is based on
@@ -171,8 +176,8 @@ system engine; see `/api/health`.)
 1. **Extract** the text (PDF/ebook via PyMuPDF with OCR fallback, Office, HTML/Markdown, images via OCR).
 2. **Clean** it (`TEXT_CLEANUP`): page numbers, running headers/footers, citation brackets, footnote marks and hyphenation breaks are removed, and English abbreviations are spelled out.
 3. **Chunk** it at paragraph, then sentence, then word boundaries into pieces of at most `TTS_CHUNK_CHARS` characters.
-4. **Synthesize** each chunk. A chunk that fails with a rate limit or network error is retried up to `TTS_MAX_RETRIES` times, waiting `TTS_BACKOFF_BASE_SECONDS`, then double that, and so on (capped at `TTS_BACKOFF_MAX_SECONDS`, plus up to 25% random jitter). If it still fails the job fails with a message naming the chunk.
-5. **Join** the audio parts, then adjust speed and normalize volume (needs ffmpeg) and export MP3.
+4. **Synthesize** each chunk, keeping each finished part in the job's `parts/` folder. If a job fails or the server restarts, running it again reuses the parts that match the same text, voice, engine and chunk size, and only the missing ones are synthesized. A chunk that fails with a rate limit or network error is retried up to `TTS_MAX_RETRIES` times, waiting `TTS_BACKOFF_BASE_SECONDS`, then double that, and so on (capped at `TTS_BACKOFF_MAX_SECONDS`, plus up to 25% random jitter). If it still fails the job fails with a message naming the chunk.
+5. **Join** the audio parts (and delete `parts/`), then adjust speed and normalize volume (needs ffmpeg) and export MP3.
 
 ## Errors
 

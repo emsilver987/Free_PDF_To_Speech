@@ -17,7 +17,7 @@ from backend.tasks.job_queue import JobQueue
 def fake_engines(monkeypatch):
     calls = {}
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         calls["synth"] = (text, engine, voice, output_dir)
         on_progress(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
         on_progress(chunks_done=1, chunks_total=1, chars_done=len(text), notice=None)
@@ -60,7 +60,7 @@ def spoken_text(monkeypatch):
     """Records the text handed to the TTS engine"""
     seen = {}
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         seen["text"] = text
         raw = Path(output_dir) / "speech_raw.mp3"
         raw.write_bytes(b"raw")
@@ -117,7 +117,7 @@ def test_convert_document_keeps_audio_when_unprocessed(tmp_path, settings, monke
     src.write_text("Hi")
     raw = tmp_path / "speech.mp3"
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         raw.write_bytes(b"raw")
         return str(raw)
 

@@ -34,6 +34,8 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
   to the engine, so long books work
 - **Rate-limit handling** - a chunk that is rate limited (or hits a network error) is retried
   with exponential backoff before the job gives up
+- **Resume from where it stopped** - finished audio parts are kept, so a job that fails at part
+  90 of 100 (or is interrupted by a restart) only redoes the missing parts
 
 ### 📄 Supported File Types
 
@@ -243,9 +245,14 @@ Every conversion gets its own folder in `jobs/` (at the project root, git-ignore
 jobs/<job_id>/
 ├── job.json        # status, settings, progress, timings and a fingerprint of the conversion
 ├── report.pdf      # the original document you uploaded
-└── report.mp3      # the finished audio (named after the document)
+├── report.mp3      # the finished audio (named after the document)
+└── parts/          # only while unfinished: the audio parts completed so far (see below)
 ```
 
+- Audio is made in parts. The finished ones are kept in `parts/` for as long as the job is
+  unfinished or failed; running or restarting the job reuses them and synthesizes only what is
+  missing (the Jobs tab shows how many parts were reused). They are only reused if the text,
+  voice, engine and `TTS_CHUNK_CHARS` are unchanged, and are deleted once the audio is joined.
 - The **Jobs** tab lists everything in `jobs/`, including conversions from earlier sessions.
 - Jobs that were still queued, or interrupted mid-conversion, **resume automatically**
   when the server starts again.
@@ -316,7 +323,7 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 │   │   └── pipeline.py             # Extract → chunk → speak → post-process
 │   ├── frontend_server.py          # Serves the UI + its config.js (used by start.sh)
 │   └── tasks/
-│       └── job_queue.py            # Persistent jobs, worker, duplicate check, ETA
+│       └── job_queue.py            # Persistent jobs, worker, duplicate check, ETA, resume
 ├── frontend/
 │   ├── index.html                  # Web UI (no build required)
 │   └── app.js                      # UI behaviour and input validation

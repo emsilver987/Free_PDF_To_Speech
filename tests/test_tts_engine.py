@@ -145,7 +145,8 @@ def test_long_text_is_synthesized_in_chunks_and_joined_in_order(make_settings, t
     assert " ".join(spoken).split() == text.split()
     assert Path(out).read_bytes() == b"".join(f"<{s}>".encode() for s in spoken)
 
-    assert progress[0] == {"chunks_done": 0, "chunks_total": len(spoken), "chars_done": 0, "notice": None}
+    assert progress[0] == {"chunks_done": 0, "chunks_total": len(spoken), "chars_done": 0, "notice": None,
+                           "chars_resumed": 0, "chunks_resumed": 0}
     assert [p["chunks_done"] for p in progress] == list(range(len(spoken) + 1))
     assert progress[-1]["chars_done"] == sum(len(s) for s in spoken)
     assert list(tmp_path.iterdir()) == [Path(out)]
