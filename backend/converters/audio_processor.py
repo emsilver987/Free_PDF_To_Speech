@@ -1,165 +1,101 @@
-"""Audio processing and optimization"""
+"""Audio post-processing (speed, volume, MP3 export) and joining of synthesized parts"""
 
-from pydub import AudioSegment
-from pathlib import Path
 import logging
 import shutil
+import wave
+from pathlib import Path
+
+from pydub import AudioSegment
 
 logger = logging.getLogger(__name__)
 
 # Check if ffmpeg is available
-FFMPEG_AVAILABLE = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
+FFMPEG_AVAILABLE = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def concatenate_audio(parts, destination):
+    """Join audio files of the same format into one file, without needing ffmpeg.
+
+    MP3 frames are self-contained, so MP3 parts can simply be appended; WAV parts are
+    merged through the wave module (they must share one sample format).
+    """
+    destination = Path(destination)
+    kind = destination.suffix.lower()
+
+    if kind == ".mp3":
+        with open(destination, "wb") as out:
+            for part in parts:
+                with open(part, "rb") as source:
+                    shutil.copyfileobj(source, out)
+    elif kind == ".wav":
+        with wave.open(str(destination), "wb") as out:
+            for index, part in enumerate(parts):
+                with wave.open(str(part), "rb") as source:
+                    if index == 0:
+                        out.setparams(source.getparams())
+                    out.writeframes(source.readframes(source.getnframes()))
+    else:
+        raise ValueError(f"Can't join {kind or 'unknown'} audio parts")
+    return destination
 
 
 class AudioProcessor:
-    """Post-process and optimize audio files"""
-    
+    """Post-process synthesized audio"""
+
+    def __init__(self, target_loudness_dbfs=-20.0):
+        self.target_loudness_dbfs = target_loudness_dbfs
+
     def process_audio(self, audio_path, speed=1.0, normalize=True, format="mp3"):
-        """
-        Post-process audio with speed adjustment and normalization
-        Falls back to simple conversion if ffmpeg unavailable
-        
-        Args:
-            audio_path: Path to source audio
-            speed: Playback speed multiplier (0.5-2.0)
-            normalize: Whether to normalize volume
-            format: Output format (mp3, wav, m4b, etc)
-            
-        Returns:
-            Path to processed audio file
+        """Adjust speed, normalize volume and export (MP3 by default).
+
+        Without ffmpeg, pydub can't read MP3 or export MP3, so the audio is kept
+        exactly as the synthesizer produced it rather than failing the whole job.
+
+        Returns the path of the processed file (the input path if it was kept as is).
         """
         audio_path = Path(audio_path)
-        
-        # Detect format from file extension
-        file_format = audio_path.suffix.lstrip(".").lower()
-        
-        # pydub needs ffmpeg for anything but WAV-to-WAV; without it, keep the audio
-        # exactly as the synthesizer produced it rather than failing the whole job
-        if not FFMPEG_AVAILABLE and not (file_format == "wav" and format == "wav"):
+
+        if not FFMPEG_AVAILABLE and not (audio_path.suffix.lower() == ".wav" and format == "wav"):
             logger.warning("ffmpeg not installed - keeping audio as generated "
                            "(no speed or volume adjustment)")
             return str(audio_path)
-        
+
+        output_path = audio_path.parent / f"{audio_path.stem}_processed.{format}"
+        file_format = audio_path.suffix.lstrip(".").lower()
         try:
-            # Load audio
             sound = AudioSegment.from_file(str(audio_path), format=file_format)
-            
-            # Apply speed adjustment (only if ffmpeg available)
-            if speed != 1.0 and FFMPEG_AVAILABLE:
-                sound = self._adjust_speed(sound, speed)
-            elif speed != 1.0 and not FFMPEG_AVAILABLE:
-                logger.warning(f"Speed adjustment skipped (ffmpeg not installed). Audio will play at normal speed.")
-            
-            # Normalize volume
+            if speed != 1.0:
+                if FFMPEG_AVAILABLE:
+                    sound = self._adjust_speed(sound, speed)
+                else:
+                    logger.warning("Speed adjustment skipped (ffmpeg not installed)")
             if normalize:
                 sound = self._normalize_volume(sound)
-            
-            # Export
-            output_path = audio_path.parent / f"{audio_path.stem}_processed.{format}"
             sound.export(str(output_path), format=format)
-            
-            logger.info(f"Processed audio saved: {output_path}")
-            
-            # Cleanup source if temporary
-            if audio_path != output_path and "temp" in str(audio_path):
-                audio_path.unlink(missing_ok=True)
-            
-            return str(output_path)
-        
         except Exception as e:
-            logger.error(f"Audio processing failed: {str(e)}")
-            # If processing fails, try to just convert to target format without modifications
-            try:
-                logger.info("Falling back to simple format conversion...")
-                sound = AudioSegment.from_file(str(audio_path), format=file_format)
-                output_path = audio_path.parent / f"{audio_path.stem}_processed.{format}"
-                sound.export(str(output_path), format=format)
-                logger.info(f"Fallback conversion saved: {output_path}")
-                return str(output_path)
-            except Exception as e2:
-                logger.error(f"Fallback conversion also failed: {str(e2)}")
-                raise
-    
-    def _adjust_speed(self, sound, speed_factor):
-        """Adjust playback speed by changing frame rate"""
-        if speed_factor == 1.0:
-            return sound
-        
-        if not FFMPEG_AVAILABLE:
-            logger.warning("ffmpeg not available, speed adjustment skipped")
-            return sound
-        
-        # Increase playback speed by reducing frame rate
-        new_frame_rate = int(sound.frame_rate * speed_factor)
-        
+            logger.error("Audio processing failed (%s); falling back to plain conversion", e)
+            sound = AudioSegment.from_file(str(audio_path), format=file_format)
+            sound.export(str(output_path), format=format)
+
+        logger.info("Processed audio saved: %s", output_path)
+        return str(output_path)
+
+    @staticmethod
+    def _adjust_speed(sound, speed_factor):
+        """Speed up (or slow down) playback by resampling"""
         try:
-            # Speed up by resampling
-            sound_with_increased_frame_rate = sound._spawn(
-                sound.raw_data,
-                overrides={"frame_rate": new_frame_rate}
-            )
-            # Reset to original frame rate (creates speed effect)
-            return sound_with_increased_frame_rate.set_frame_rate(sound.frame_rate)
+            faster = sound._spawn(sound.raw_data,
+                                  overrides={"frame_rate": int(sound.frame_rate * speed_factor)})
+            return faster.set_frame_rate(sound.frame_rate)
         except Exception as e:
-            logger.warning(f"Speed adjustment failed, returning original: {str(e)}")
+            logger.warning("Speed adjustment failed, keeping original speed: %s", e)
             return sound
-    
-    def _normalize_volume(self, sound, target_db=-20.0):
-        """Normalize audio to target loudness"""
+
+    def _normalize_volume(self, sound):
+        """Bring the audio to the target loudness"""
         try:
-            current_db = sound.dBFS
-            gain = target_db - current_db
-            
-            if gain != 0:
-                return sound.apply_gain(gain)
-            return sound
+            gain = self.target_loudness_dbfs - sound.dBFS
+            return sound.apply_gain(gain) if gain != 0 else sound
         except Exception as e:
-            logger.warning(f"Normalization failed: {str(e)}")
+            logger.warning("Normalization failed: %s", e)
             return sound
-    
-    def split_by_chapters(self, audio_path, chapter_markers):
-        """
-        Split audio into chapters
-        
-        Args:
-            audio_path: Path to full audio
-            chapter_markers: List of (name, time_ms) tuples
-            
-        Returns:
-            List of chapter file paths
-        """
-        audio_path = Path(audio_path)
-        file_format = audio_path.suffix.lstrip(".").lower()
-        sound = AudioSegment.from_file(str(audio_path), format=file_format)
-        
-        chapters = []
-        output_dir = audio_path.parent / "chapters"
-        output_dir.mkdir(exist_ok=True)
-        
-        for i, (name, start_ms) in enumerate(chapter_markers):
-            # Get end time from next marker or end of audio
-            end_ms = chapter_markers[i + 1][1] if i + 1 < len(chapter_markers) else len(sound)
-            
-            # Extract chapter
-            chapter = sound[start_ms:end_ms]
-            chapter_path = output_dir / f"{i:02d}_{name}.mp3"
-            chapter.export(str(chapter_path), format="mp3")
-            
-            chapters.append(str(chapter_path))
-        
-        return chapters
-    
-    def get_audio_info(self, audio_path):
-        """Get audio file metadata"""
-        audio_path = Path(audio_path)
-        file_format = audio_path.suffix.lstrip(".").lower()
-        sound = AudioSegment.from_file(str(audio_path), format=file_format)
-        
-        return {
-            "filename": audio_path.name,
-            "format": file_format,
-            "duration_seconds": len(sound) / 1000.0,
-            "channels": sound.channels,
-            "sample_rate": sound.frame_rate,
-            "file_size_mb": audio_path.stat().st_size / (1024 * 1024)
-        }

@@ -2,14 +2,53 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from gtts import gTTSError
 
-from converters import tts_engine as tts_module
-from converters.tts_engine import TTSEngine
+from backend.converters import tts_engine as tts_module
+from backend.converters.tts_engine import TTSEngine, TTSError
 
 
 @pytest.fixture
-def tts():
-    return TTSEngine()
+def tts(settings):
+    return TTSEngine(settings)
+
+
+def make_voice(id, name, languages=(), gender="female"):
+    voice = MagicMock(id=id, gender=gender, languages=list(languages))
+    voice.name = name
+    return voice
+
+
+class FakeGTTS:
+    """Stand-in for gTTS that records requests and writes a tiny 'mp3' per chunk"""
+
+    calls = []
+    failures = []   # exceptions to raise, one per call, before succeeding
+
+    def __init__(self, text, lang, slow):
+        self.text, self.lang = text, lang
+        FakeGTTS.calls.append((text, lang, slow))
+
+    def save(self, path):
+        if FakeGTTS.failures:
+            raise FakeGTTS.failures.pop(0)
+        Path(path).write_bytes(f"<{self.text}>".encode())
+
+
+@pytest.fixture
+def fake_gtts(monkeypatch):
+    FakeGTTS.calls, FakeGTTS.failures = [], []
+    monkeypatch.setattr(tts_module, "gTTS", FakeGTTS)
+    return FakeGTTS
+
+
+# --- engines and voices -----------------------------------------------------------
+
+def test_engine_list(tts):
+    assert tts.engines() == [
+        {"id": "gtts", "label": "Google TTS (Online, High Quality)"},
+        {"id": "system", "label": "System TTS (Offline, Fast)"},
+    ]
 
 
 def test_gtts_voices(tts):
@@ -18,14 +57,21 @@ def test_gtts_voices(tts):
     assert [v for v in voices if v.get("default")] == [voices[0]]
 
 
-def test_unknown_engine_has_no_voices(tts):
-    assert tts.get_voices("nope") == []
+def test_unknown_engine(tts, tmp_path):
+    with pytest.raises(ValueError, match="Unknown engine"):
+        tts.get_voices("nope")
+    with pytest.raises(ValueError, match="Unknown engine"):
+        tts.synthesize("hi", engine="bogus", voice=None, output_dir=tmp_path)
 
 
-def make_voice(id, name, languages=(), gender="female"):
-    voice = MagicMock(id=id, gender=gender, languages=list(languages))
-    voice.name = name
-    return voice
+@pytest.mark.parametrize("voice", [None, "", "default", "fr"])
+def test_valid_voices_pass_validation(tts, voice):
+    tts.validate_voice("gtts", voice)
+
+
+def test_unknown_voice_is_rejected(tts):
+    with pytest.raises(ValueError, match="'xx' is not available for Google TTS"):
+        tts.validate_voice("gtts", "xx")
 
 
 def test_system_voices_mark_english_as_default(tts, monkeypatch):
@@ -76,106 +122,180 @@ def test_system_voices_fallback_when_none_found(tts, monkeypatch):
     assert tts.get_voices("system") == [{"id": "default", "name": "System Default Voice", "default": True}]
 
 
-def test_synthesize_unknown_engine(tts, tmp_path):
-    with pytest.raises(ValueError, match="Unknown engine"):
-        tts.synthesize("hi", engine="bogus", output_dir=tmp_path)
-
+# --- chunked synthesis ----------------------------------------------------------------
 
 @pytest.mark.parametrize("voice, expected_lang", [(None, "en"), ("default", "en"), ("fr", "fr")])
-def test_gtts_synthesis(tts, tmp_path, monkeypatch, voice, expected_lang):
-    created = {}
-
-    class FakeGTTS:
-        def __init__(self, text, lang, slow):
-            created.update(text=text, lang=lang, slow=slow)
-
-        def save(self, path):
-            Path(path).write_bytes(b"mp3")
-
-    monkeypatch.setattr(tts_module, "gTTS", FakeGTTS)
+def test_gtts_synthesis(tts, tmp_path, fake_gtts, voice, expected_lang):
     out = tts.synthesize("Hello", engine="gtts", voice=voice, output_dir=tmp_path / "out")
-    assert Path(out).read_bytes() == b"mp3"
+    assert Path(out).read_bytes() == b"<Hello>"
     assert Path(out).suffix == ".mp3"
-    assert created == {"text": "Hello", "lang": expected_lang, "slow": False}
+    assert fake_gtts.calls == [("Hello", expected_lang, False)]
+    assert list((tmp_path / "out").iterdir()) == [Path(out)]   # no parts left behind
 
 
-def test_gtts_errors_propagate(tts, tmp_path, monkeypatch):
-    class FailingGTTS:
+def test_long_text_is_synthesized_in_chunks_and_joined_in_order(make_settings, tmp_path, fake_gtts):
+    tts = TTSEngine(make_settings(TTS_CHUNK_CHARS="50"))
+    text = "Alpha one is here. Beta two is here. Gamma three is here. Delta four is here."
+    progress = []
+    out = tts.synthesize(text, engine="gtts", voice="en", output_dir=tmp_path,
+                         on_progress=lambda **info: progress.append(info))
+
+    spoken = [call[0] for call in fake_gtts.calls]
+    assert len(spoken) > 1 and all(len(s) <= 50 for s in spoken)
+    assert " ".join(spoken).split() == text.split()
+    assert Path(out).read_bytes() == b"".join(f"<{s}>".encode() for s in spoken)
+
+    assert progress[0] == {"chunks_done": 0, "chunks_total": len(spoken), "chars_done": 0, "notice": None}
+    assert [p["chunks_done"] for p in progress] == list(range(len(spoken) + 1))
+    assert progress[-1]["chars_done"] == sum(len(s) for s in spoken)
+    assert list(tmp_path.iterdir()) == [Path(out)]
+
+
+def test_rate_limited_chunk_is_retried_with_backoff(make_settings, tmp_path, fake_gtts):
+    tts = TTSEngine(make_settings(TTS_MAX_RETRIES="3"))
+    response = MagicMock(status_code=429)
+    fake_gtts.failures = [gTTSError("429 (Too Many Requests)", response=response)] * 2
+    progress = []
+    out = tts.synthesize("Hello", engine="gtts", voice=None, output_dir=tmp_path,
+                         on_progress=lambda **info: progress.append(info))
+
+    assert Path(out).read_bytes() == b"<Hello>"
+    assert len(fake_gtts.calls) == 3
+    notices = [p["notice"] for p in progress if p["notice"]]
+    assert len(notices) == 2
+    assert "Google TTS (Online, High Quality) is rate limiting requests - retrying in" in notices[0]
+    assert "(retry 1 of 3)" in notices[0] and "(retry 2 of 3)" in notices[1]
+    assert progress[-1]["notice"] is None      # cleared once the chunk went through
+
+
+def test_waits_grow_exponentially_between_retries(make_settings, tmp_path, fake_gtts, monkeypatch):
+    waits = []
+    monkeypatch.setattr("backend.converters.backoff.time.sleep", waits.append)
+    monkeypatch.setattr("backend.converters.backoff.random.random", lambda: 0.0)
+    tts = TTSEngine(make_settings(TTS_MAX_RETRIES="4", TTS_BACKOFF_BASE_SECONDS="2",
+                                  TTS_BACKOFF_MAX_SECONDS="60"))
+    fake_gtts.failures = [gTTSError("boom")] * 3
+    tts.synthesize("Hello", engine="gtts", voice=None, output_dir=tmp_path)
+    assert waits == [2, 4, 8]
+
+
+def test_gives_up_with_a_clear_error_and_cleans_up(make_settings, tmp_path, fake_gtts):
+    tts = TTSEngine(make_settings(TTS_MAX_RETRIES="2", TTS_CHUNK_CHARS="50"))
+    fake_gtts.failures = [gTTSError("429")] * 10
+    with pytest.raises(TTSError, match=r"gave up on part 1 of 2 after 2 retries"):
+        tts.synthesize("First part is long enough. Second part is also long enough.", engine="gtts",
+                       voice=None, output_dir=tmp_path)
+    assert len(fake_gtts.calls) == 3
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_non_network_errors_are_not_retried(tts, tmp_path, monkeypatch):
+    class BadLanguage:
+        calls = 0
+
         def __init__(self, *args, **kwargs):
-            raise ConnectionError("offline")
+            BadLanguage.calls += 1
+            raise ValueError("Language not supported: xx")
 
-    monkeypatch.setattr(tts_module, "gTTS", FailingGTTS)
-    with pytest.raises(ConnectionError):
-        tts.synthesize("Hello", output_dir=tmp_path)
-
-
-def test_default_output_dir(tts, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-
-    class FakeGTTS:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def save(self, path):
-            Path(path).write_bytes(b"mp3")
-
-    monkeypatch.setattr(tts_module, "gTTS", FakeGTTS)
-    out = tts.synthesize("Hello")
-    assert Path(out).parent == Path("outputs")
+    monkeypatch.setattr(tts_module, "gTTS", BadLanguage)
+    with pytest.raises(ValueError, match="Language not supported"):
+        tts.synthesize("Hello", engine="gtts", voice="xx", output_dir=tmp_path)
+    assert BadLanguage.calls == 1
 
 
-def test_system_synthesis_sets_voice(tts, tmp_path, monkeypatch):
+def test_connection_failure_is_described_as_a_failed_request(make_settings, tmp_path, fake_gtts):
+    tts = TTSEngine(make_settings(TTS_MAX_RETRIES="1"))
+    fake_gtts.failures = [gTTSError("Failed to connect")]
+    notices = []
+    tts.synthesize("Hello", engine="gtts", voice=None, output_dir=tmp_path,
+                   on_progress=lambda **info: notices.append(info["notice"]))
+    assert any(n and "request failed - retrying" in n for n in notices)
+
+
+def test_no_text_is_rejected(tts, tmp_path):
+    with pytest.raises(ValueError, match="No text"):
+        tts.synthesize("   ", engine="gtts", voice=None, output_dir=tmp_path)
+
+
+# --- system engine ----------------------------------------------------------------------
+
+def fake_pyttsx3(monkeypatch, voices=()):
+    """pyttsx3 stand-in whose save_to_file writes a real (tiny) WAV"""
+    import wave
+
     engine = MagicMock()
+    engine.getProperty.side_effect = lambda name: list(voices) if name == "voices" else None
+
+    def save_to_file(text, path):
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\x01\x00" * 10)
+
+    engine.save_to_file.side_effect = save_to_file
     monkeypatch.setattr(tts_module.pyttsx3, "init", lambda: engine)
+    return engine
+
+
+def test_system_synthesis_sets_voice_rate_and_volume(tts, tmp_path, monkeypatch):
+    engine = fake_pyttsx3(monkeypatch)
     out = tts.synthesize("Hello", engine="system", voice="v1", output_dir=tmp_path)
     assert out.endswith(".wav")
     engine.setProperty.assert_any_call("voice", "v1")
-    engine.save_to_file.assert_called_once_with("Hello", out)
+    engine.setProperty.assert_any_call("rate", 150)
+    engine.setProperty.assert_any_call("volume", 0.9)
     engine.runAndWait.assert_called_once()
+
+
+def test_system_synthesis_chunks_are_joined_into_one_wav(make_settings, tmp_path, monkeypatch):
+    import wave
+
+    engine = fake_pyttsx3(monkeypatch)
+    tts = TTSEngine(make_settings(TTS_CHUNK_CHARS="50"))
+    out = tts.synthesize("One sentence here. Another sentence here. A third sentence here.",
+                         engine="system", voice=None, output_dir=tmp_path)
+    parts = engine.save_to_file.call_count
+    assert parts > 1
+    with wave.open(out) as w:
+        assert w.getnframes() == 10 * parts
 
 
 @pytest.mark.parametrize("voice", [None, "default"])
 def test_system_synthesis_defaults_to_english(tts, tmp_path, monkeypatch, voice):
-    engine = MagicMock()
-    engine.getProperty.side_effect = lambda name: (
-        [make_voice("af", "Afrikaans", ["af"]), make_voice("en-us", "English (America)", ["en-us"])]
-        if name == "voices" else None)
-    monkeypatch.setattr(tts_module.pyttsx3, "init", lambda: engine)
+    engine = fake_pyttsx3(monkeypatch, [make_voice("af", "Afrikaans", ["af"]),
+                                        make_voice("en-us", "English (America)", ["en-us"])])
     tts.synthesize("Hello", engine="system", voice=voice, output_dir=tmp_path)
     engine.setProperty.assert_any_call("voice", "en-us")
 
 
 def test_system_synthesis_without_english_uses_os_default(tts, tmp_path, monkeypatch):
-    engine = MagicMock()
-    engine.getProperty.side_effect = lambda name: [make_voice("de", "German", ["de"])] if name == "voices" else None
-    monkeypatch.setattr(tts_module.pyttsx3, "init", lambda: engine)
-    tts.synthesize("Hallo", engine="system", output_dir=tmp_path)
+    engine = fake_pyttsx3(monkeypatch, [make_voice("de", "German", ["de"])])
+    tts.synthesize("Hallo", engine="system", voice=None, output_dir=tmp_path)
     assert not any(c.args[0] == "voice" for c in engine.setProperty.call_args_list)
 
 
 def test_system_synthesis_bad_voice_falls_back(tts, tmp_path, monkeypatch):
-    engine = MagicMock()
+    engine = fake_pyttsx3(monkeypatch)
+    real_set = engine.setProperty
 
     def set_property(name, value):
         if name == "voice":
             raise KeyError(value)
 
-    engine.setProperty.side_effect = set_property
-    monkeypatch.setattr(tts_module.pyttsx3, "init", lambda: engine)
+    real_set.side_effect = set_property
     out = tts.synthesize("Hello", engine="system", voice="missing", output_dir=tmp_path)
-    engine.save_to_file.assert_called_once_with("Hello", out)
+    assert Path(out).exists()
 
 
-def test_system_synthesis_errors_propagate(tts, tmp_path, monkeypatch):
+def test_system_synthesis_errors_propagate_without_retrying(tts, tmp_path, monkeypatch):
+    calls = []
+
     def boom():
+        calls.append(1)
         raise RuntimeError("no driver")
 
     monkeypatch.setattr(tts_module.pyttsx3, "init", boom)
-    with pytest.raises(RuntimeError):
-        tts.synthesize("Hello", engine="system", output_dir=tmp_path)
-
-
-@pytest.mark.parametrize("method", ["_elevenlabs", "_coqui_tts"])
-def test_unimplemented_engines(tts, tmp_path, method):
-    with pytest.raises(NotImplementedError):
-        getattr(tts, method)("Hello", None, tmp_path)
+    with pytest.raises(RuntimeError, match="no driver"):
+        tts.synthesize("Hello", engine="system", voice=None, output_dir=tmp_path)
+    assert len(calls) == 1
