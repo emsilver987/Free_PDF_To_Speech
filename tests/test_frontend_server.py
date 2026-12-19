@@ -68,6 +68,7 @@ def test_main_parses_args_and_shuts_down_cleanly(monkeypatch, caplog):
 
     monkeypatch.setattr(frontend_server, "make_server", fake_make_server)
     monkeypatch.setenv("LOG_FILE", "")
+    monkeypatch.setenv("HOST", "0.0.0.0")
     with caplog.at_level("INFO"):
         frontend_server.main(["--port", "8081", "--api-port", "5001"])
     assert created == {"port": 8081, "api_port": 5001, "host": "0.0.0.0", "closed": True}

@@ -1,8 +1,8 @@
-"""All settings, read from the environment (and the project's .env file).
+"""All settings, read at runtime from the project's .env file.
 
-SETUP.sh writes a .env containing ENV_DEFAULTS; edit that file to change a setting.
-A real environment variable always wins over .env, so start.sh can pick a free port
-for one run without touching the file.
+.env is the single place values and their defaults live; nothing is repeated here.
+A real environment variable overrides the file for one run (start.sh uses this to move
+to a free port without touching the file).
 """
 
 import math
@@ -13,30 +13,6 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 
-# Every setting and its default. SETUP.sh writes these same values into .env
-# (tests/test_config.py fails if the two drift apart).
-ENV_DEFAULTS = {
-    "HOST": "0.0.0.0",
-    "BACKEND_PORT": "5000",
-    "FRONTEND_PORT": "8080",
-    "JOBS_DIR": "jobs",
-    "LOG_LEVEL": "INFO",
-    "LOG_FILE": "logs/document_to_speech.log",   # empty = log to the console only
-    "MAX_UPLOAD_MB": "100",
-    "DEFAULT_ENGINE": "gtts",
-    "SPEED_MIN": "0.5",
-    "SPEED_MAX": "2.0",
-    "DEFAULT_SPEED": "1.0",
-    "TTS_CHUNK_CHARS": "1000",                   # text is sent to the TTS engine in pieces this big
-    "TTS_MAX_RETRIES": "5",                      # per piece, on rate limits / network errors
-    "TTS_BACKOFF_BASE_SECONDS": "2",             # wait 2, 4, 8, 16, ... seconds between retries
-    "TTS_BACKOFF_MAX_SECONDS": "60",
-    "OCR_SCALE": "1.7",
-    "TARGET_LOUDNESS_DBFS": "-20",
-    "SYSTEM_TTS_RATE": "150",                    # words per minute
-    "SYSTEM_TTS_VOLUME": "0.9",
-}
-
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 
@@ -44,12 +20,14 @@ class ConfigError(ValueError):
     """A setting has a value the program can't use"""
 
 
-def load_env_file(path=ENV_FILE):
-    """Copy KEY=VALUE lines from a .env file into os.environ (existing variables win)"""
+def read_env_file(path=ENV_FILE):
+    """KEY=VALUE pairs from a .env file (comments and blank lines skipped, quotes stripped)"""
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
-        return
+        raise ConfigError(f"Settings file not found: {path}. "
+                          "Restore it with `git checkout .env`.") from None
+    values = {}
     for line in lines:
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -58,11 +36,19 @@ def load_env_file(path=ENV_FILE):
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        os.environ.setdefault(key.strip(), value)
+        values[key.strip()] = value
+    return values
+
+
+def _get(env, key):
+    try:
+        return env[key].strip()
+    except KeyError:
+        raise ConfigError(f"{key} is missing - add it to {ENV_FILE}") from None
 
 
 def _number(env, key, kind, minimum=None, maximum=None):
-    raw = env.get(key, ENV_DEFAULTS[key]).strip()
+    raw = _get(env, key)
     try:
         value = kind(raw)
     except ValueError:
@@ -77,7 +63,7 @@ def _number(env, key, kind, minimum=None, maximum=None):
 
 
 def _path(env, key):
-    raw = env.get(key, ENV_DEFAULTS[key]).strip()
+    raw = _get(env, key)
     if not raw:
         return None
     path = Path(raw).expanduser()
@@ -107,16 +93,15 @@ class Settings:
     system_tts_volume: float
 
     @classmethod
-    def from_env(cls, environ=None):
-        """Settings from `environ` (default: the .env file plus real environment variables).
+    def from_env(cls, overrides=None, env_file=ENV_FILE):
+        """Settings from the .env file, overridden by `overrides`.
 
-        A mapping passed in is used as-is, with defaults for anything missing.
+        `overrides` defaults to the real environment variables; tests pass a dict of
+        their own so the environment can't leak in.
         """
-        if environ is None:
-            load_env_file()
-            environ = os.environ
+        environ = {**read_env_file(env_file), **(os.environ if overrides is None else overrides)}
 
-        log_level = environ.get("LOG_LEVEL", ENV_DEFAULTS["LOG_LEVEL"]).strip().upper()
+        log_level = _get(environ, "LOG_LEVEL").upper()
         if log_level not in LOG_LEVELS:
             raise ConfigError(f"LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}, got {log_level!r}")
 
@@ -126,14 +111,14 @@ class Settings:
         backoff_base = _number(environ, "TTS_BACKOFF_BASE_SECONDS", float, minimum=0)
 
         return cls(
-            host=environ.get("HOST", ENV_DEFAULTS["HOST"]).strip(),
+            host=_get(environ, "HOST"),
             backend_port=_number(environ, "BACKEND_PORT", int, minimum=1, maximum=65535),
             frontend_port=_number(environ, "FRONTEND_PORT", int, minimum=1, maximum=65535),
             jobs_dir=_path(environ, "JOBS_DIR"),
             log_level=log_level,
             log_file=_path(environ, "LOG_FILE"),
             max_upload_mb=_number(environ, "MAX_UPLOAD_MB", int, minimum=1),
-            default_engine=environ.get("DEFAULT_ENGINE", ENV_DEFAULTS["DEFAULT_ENGINE"]).strip(),
+            default_engine=_get(environ, "DEFAULT_ENGINE"),
             speed_min=speed_min,
             speed_max=speed_max,
             default_speed=default_speed,

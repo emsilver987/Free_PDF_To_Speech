@@ -200,58 +200,13 @@ if [ -d .git ]; then
 fi
 
 # --- Settings (.env) ---------------------------------------------------------------
-# Every setting the program reads lives in .env (see backend/config.py). A new .env gets
-# the defaults below; an existing one is never overwritten - settings it is missing (for
-# example ones added by an update) are appended with their defaults. Edit .env to override.
-ENV_DEFAULTS_TEXT=$(cat <<'ENV_DEFAULTS'
-# Network
-HOST=0.0.0.0
-BACKEND_PORT=5000
-FRONTEND_PORT=8080
-# Where each job keeps its document and audio (relative to the project folder)
-JOBS_DIR=jobs
-# Logging: DEBUG, INFO, WARNING, ERROR or CRITICAL. LOG_FILE empty = console only
-LOG_LEVEL=INFO
-LOG_FILE=logs/document_to_speech.log
-# Upload limit (MB per request)
-MAX_UPLOAD_MB=100
-# Conversion defaults and limits
-DEFAULT_ENGINE=gtts
-SPEED_MIN=0.5
-SPEED_MAX=2.0
-DEFAULT_SPEED=1.0
-# Text goes to the TTS engine in pieces of this many characters
-TTS_CHUNK_CHARS=1000
-# A piece that fails (rate limit, network) is retried this many times, waiting
-# BASE, 2x BASE, 4x BASE ... seconds (at most MAX) between tries
-TTS_MAX_RETRIES=5
-TTS_BACKOFF_BASE_SECONDS=2
-TTS_BACKOFF_MAX_SECONDS=60
-# Audio and OCR
-OCR_SCALE=1.7
-TARGET_LOUDNESS_DBFS=-20
-SYSTEM_TTS_RATE=150
-SYSTEM_TTS_VOLUME=0.9
-ENV_DEFAULTS
-)
-
-if [ ! -f .env ]; then
-    printf '%s\n' "$ENV_DEFAULTS_TEXT" > .env
-    echo -e "${GREEN}✅ Settings${NC} written to .env with the defaults (edit it to override)"
+# Every setting lives in the tracked .env file (read by backend/config.py and start.sh).
+# Edit it to override a default.
+if [ -f .env ]; then
+    echo -e "${GREEN}✅ Settings${NC} found in .env (edit it to override a default)"
 else
-    added=0
-    while IFS= read -r line; do
-        case "$line" in ''|'#'*) continue ;; esac
-        if ! grep -q "^${line%%=*}=" .env; then
-            printf '%s\n' "$line" >> .env
-            added=$((added + 1))
-        fi
-    done <<< "$ENV_DEFAULTS_TEXT"
-    if [ "$added" -gt 0 ]; then
-        echo -e "${GREEN}✅ Settings${NC}: added $added missing default(s) to your existing .env"
-    else
-        echo -e "${GREEN}✅ Settings${NC} (.env) already up to date"
-    fi
+    echo -e "${RED}❌ .env is missing${NC} - it holds the settings. Restore it with: git checkout .env"
+    exit 1
 fi
 
 echo ""

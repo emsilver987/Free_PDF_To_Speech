@@ -43,8 +43,7 @@ logs/
 temp*
 *.log
 
-# Environment
-.env
+# Environment (.env itself is tracked: it holds the default settings)
 .env.local
 .env.*.local
 

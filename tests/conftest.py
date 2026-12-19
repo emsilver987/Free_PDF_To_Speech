@@ -43,18 +43,28 @@ def make_app():
             time.sleep(0.02)
 
 
+# Values the tests assert on. Pinned here so editing your own .env (a different port or
+# speed limit) can't break the suite; everything else comes from the real .env.
+TEST_SETTINGS = {
+    "HOST": "0.0.0.0", "BACKEND_PORT": "5000", "FRONTEND_PORT": "8080",
+    "MAX_UPLOAD_MB": "100", "DEFAULT_ENGINE": "gtts",
+    "SPEED_MIN": "0.5", "SPEED_MAX": "2.0", "DEFAULT_SPEED": "1.0",
+    "TTS_CHUNK_CHARS": "1000", "TTS_MAX_RETRIES": "5",
+    "TARGET_LOUDNESS_DBFS": "-20", "SYSTEM_TTS_RATE": "150", "SYSTEM_TTS_VOLUME": "0.9",
+    "LOG_LEVEL": "INFO", "LOG_FILE": "",                       # console only
+    "TTS_BACKOFF_BASE_SECONDS": "0", "TTS_BACKOFF_MAX_SECONDS": "0",   # no waiting in tests
+}
+
+
 @pytest.fixture
 def make_settings(tmp_path):
-    """Settings for tests: jobs in tmp_path, console-only logging, no waiting between retries.
+    """Settings for tests: jobs in tmp_path plus TEST_SETTINGS, then any overrides.
 
-    Built from a plain dict, so neither the real .env nor the environment leaks in.
+    Built from a dict, so the real environment variables never leak in.
     """
 
     def _make(**overrides):
-        values = {"JOBS_DIR": str(tmp_path / "jobs"), "LOG_FILE": "",
-                  "TTS_BACKOFF_BASE_SECONDS": "0", "TTS_BACKOFF_MAX_SECONDS": "0"}
-        values.update(overrides)
-        return Settings.from_env(values)
+        return Settings.from_env({"JOBS_DIR": str(tmp_path / "jobs"), **TEST_SETTINGS, **overrides})
 
     return _make
 

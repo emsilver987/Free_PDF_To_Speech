@@ -76,8 +76,7 @@ The setup script will:
 - ✅ Install ffmpeg and tesseract with your system's package manager (stops with clear
   instructions if it can't)
 - ✅ Create a Python virtual environment and install the dependencies from `pyproject.toml`
-- ✅ Write a `.env` file with the default settings (an existing `.env` is never overwritten;
-  settings it is missing are appended)
+- ✅ Check that `.env` (the settings file, tracked in git) is present
 - ✅ Install the test tools and enable the pre-commit hook
 - ✅ Offer to start the app
 
@@ -321,7 +320,7 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 ├── tests/                           # pytest suite (run: pytest)
 ├── jobs/                            # One folder per job: document, audio, status (git-ignored)
 ├── logs/                            # Rotating log file (git-ignored)
-├── .env                             # Your settings; created by SETUP.sh (git-ignored)
+├── .env                             # All settings and their defaults (tracked; read at runtime)
 ├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
 ├── pyproject.toml                  # Dependencies, pytest & coverage config (80% minimum)
 ├── package.json                    # Jest config (60% minimum)
@@ -338,11 +337,11 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 
 ### Settings (`.env`)
 
-All settings live in one file, `.env` in the project folder. `SETUP.sh` creates it with the
-defaults below (and never overwrites an existing one; it only appends settings that are
-missing). Edit the file and restart to change anything. A real environment variable
-overrides `.env` for one run, e.g. `FRONTEND_PORT=8090 ./start.sh`. An invalid value stops
-the server at start-up with a message naming the setting.
+All settings and their defaults live in one tracked file, `.env`, which `backend/config.py`
+reads when the app starts (and `start.sh` sources for the ports). Nothing is repeated in the
+code. Edit the file and restart to change a value; the file's comments explain each one. A
+real environment variable overrides it for one run, e.g. `FRONTEND_PORT=8090 ./start.sh`.
+A missing key or an invalid value stops the server at start-up with a message naming it.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
