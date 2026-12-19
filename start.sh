@@ -24,13 +24,13 @@ cd "$SCRIPT_DIR" || exit 1
 
 PID_FILE=".run/start.pids"          # PIDs of the copy started last time
 
-# --- settings: .env holds the preferred ports (SETUP.sh creates it) --------------------
-if [ -f .env ]; then
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env
-    set +a
-fi
+# --- settings: preferred ports come from .env.example (defaults), then .env (yours) ------
+set -a
+# shellcheck disable=SC1091
+[ -f .env.example ] && . ./.env.example
+# shellcheck disable=SC1091
+[ -f .env ] && . ./.env
+set +a
 PREFERRED_BACKEND_PORT="${BACKEND_PORT:-5000}"
 PREFERRED_FRONTEND_PORT="${FRONTEND_PORT:-8080}"
 

@@ -8,6 +8,7 @@ import pytest
 
 import time
 
+from backend import config
 from backend.app import create_app
 from backend.config import Settings
 
@@ -43,28 +44,26 @@ def make_app():
             time.sleep(0.02)
 
 
-# Values the tests assert on. Pinned here so editing your own .env (a different port or
-# speed limit) can't break the suite; everything else comes from the real .env.
-TEST_SETTINGS = {
-    "HOST": "0.0.0.0", "BACKEND_PORT": "5000", "FRONTEND_PORT": "8080",
-    "MAX_UPLOAD_MB": "100", "DEFAULT_ENGINE": "gtts",
-    "SPEED_MIN": "0.5", "SPEED_MAX": "2.0", "DEFAULT_SPEED": "1.0",
-    "TTS_CHUNK_CHARS": "1000", "TTS_MAX_RETRIES": "5",
-    "TARGET_LOUDNESS_DBFS": "-20", "SYSTEM_TTS_RATE": "150", "SYSTEM_TTS_VOLUME": "0.9",
-    "LOG_LEVEL": "INFO", "LOG_FILE": "",                       # console only
-    "TTS_BACKOFF_BASE_SECONDS": "0", "TTS_BACKOFF_MAX_SECONDS": "0",   # no waiting in tests
-}
+@pytest.fixture(autouse=True)
+def ignore_the_users_env_file(monkeypatch, tmp_path_factory):
+    """Tests run on the defaults in .env.example, never on the developer's own .env"""
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path_factory.mktemp("no-env") / ".env")
 
 
 @pytest.fixture
 def make_settings(tmp_path):
-    """Settings for tests: jobs in tmp_path plus TEST_SETTINGS, then any overrides.
+    """Settings for tests: the .env.example defaults, jobs in tmp_path, console-only logging
+    and no waiting between retries, then any overrides.
 
     Built from a dict, so the real environment variables never leak in.
     """
 
     def _make(**overrides):
-        return Settings.from_env({"JOBS_DIR": str(tmp_path / "jobs"), **TEST_SETTINGS, **overrides})
+        return Settings.from_env({
+            "JOBS_DIR": str(tmp_path / "jobs"), "LOG_FILE": "",
+            "TTS_BACKOFF_BASE_SECONDS": "0", "TTS_BACKOFF_MAX_SECONDS": "0",
+            **overrides,
+        })
 
     return _make
 

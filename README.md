@@ -76,7 +76,7 @@ The setup script will:
 - ✅ Install ffmpeg and tesseract with your system's package manager (stops with clear
   instructions if it can't)
 - ✅ Create a Python virtual environment and install the dependencies from `pyproject.toml`
-- ✅ Check that `.env` (the settings file, tracked in git) is present
+- ✅ Create your `.env` from `.env.example` if it doesn't exist (an existing `.env` is never touched)
 - ✅ Install the test tools and enable the pre-commit hook
 - ✅ Offer to start the app
 
@@ -320,7 +320,8 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 ├── tests/                           # pytest suite (run: pytest)
 ├── jobs/                            # One folder per job: document, audio, status (git-ignored)
 ├── logs/                            # Rotating log file (git-ignored)
-├── .env                             # All settings and their defaults (tracked; read at runtime)
+├── .env.example                     # Default settings (tracked); SETUP.sh copies it to .env
+├── .env                             # Your settings (git-ignored; read at runtime)
 ├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
 ├── pyproject.toml                  # Dependencies, pytest & coverage config (80% minimum)
 ├── package.json                    # Jest config (60% minimum)
@@ -337,11 +338,13 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 
 ### Settings (`.env`)
 
-All settings and their defaults live in one tracked file, `.env`, which `backend/config.py`
-reads when the app starts (and `start.sh` sources for the ports). Nothing is repeated in the
-code. Edit the file and restart to change a value; the file's comments explain each one. A
-real environment variable overrides it for one run, e.g. `FRONTEND_PORT=8090 ./start.sh`.
-A missing key or an invalid value stops the server at start-up with a message naming it.
+The defaults live in the tracked `.env.example`. `SETUP.sh` copies it to your own `.env` (git-ignored,
+so it's the place for anything private) the first time and never overwrites it afterwards. At
+start-up `backend/config.py` reads `.env.example`, then `.env`, then real environment variables,
+each overriding the last, so a key missing from an older `.env` falls back to its default. Nothing
+is repeated in the code. Edit `.env` and restart to change a value; the comments in the file
+explain each one. One-off override: `FRONTEND_PORT=8090 ./start.sh`. An invalid value stops the
+server at start-up with a message naming it.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|

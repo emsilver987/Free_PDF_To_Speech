@@ -1,8 +1,9 @@
-"""All settings, read at runtime from the project's .env file.
+"""All settings, read at runtime from .env.example (the defaults), .env (yours) and the
+environment, in that order of increasing priority.
 
-.env is the single place values and their defaults live; nothing is repeated here.
-A real environment variable overrides the file for one run (start.sh uses this to move
-to a free port without touching the file).
+The values live only in those files; nothing is repeated here. SETUP.sh copies
+.env.example to .env. A real environment variable overrides both for one run
+(start.sh uses this to move to a free port without touching a file).
 """
 
 import math
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULTS_FILE = PROJECT_ROOT / ".env.example"
 ENV_FILE = PROJECT_ROOT / ".env"
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -20,13 +22,18 @@ class ConfigError(ValueError):
     """A setting has a value the program can't use"""
 
 
-def read_env_file(path=ENV_FILE):
-    """KEY=VALUE pairs from a .env file (comments and blank lines skipped, quotes stripped)"""
+def read_env_file(path, required=True):
+    """KEY=VALUE pairs from a .env-style file (comments and blank lines skipped, quotes stripped)
+
+    A missing file is an error when `required`, otherwise just empty.
+    """
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
+        if not required:
+            return {}
         raise ConfigError(f"Settings file not found: {path}. "
-                          "Restore it with `git checkout .env`.") from None
+                          "Restore it with `git checkout .env.example`.") from None
     values = {}
     for line in lines:
         line = line.strip()
@@ -44,7 +51,7 @@ def _get(env, key):
     try:
         return env[key].strip()
     except KeyError:
-        raise ConfigError(f"{key} is missing - add it to {ENV_FILE}") from None
+        raise ConfigError(f"{key} is missing - add it to {DEFAULTS_FILE}") from None
 
 
 def _number(env, key, kind, minimum=None, maximum=None):
@@ -93,13 +100,17 @@ class Settings:
     system_tts_volume: float
 
     @classmethod
-    def from_env(cls, overrides=None, env_file=ENV_FILE):
-        """Settings from the .env file, overridden by `overrides`.
+    def from_env(cls, overrides=None, env_file=None, defaults_file=None):
+        """Settings: defaults file, then the user's .env, then `overrides`.
 
         `overrides` defaults to the real environment variables; tests pass a dict of
         their own so the environment can't leak in.
         """
-        environ = {**read_env_file(env_file), **(os.environ if overrides is None else overrides)}
+        environ = {
+            **read_env_file(DEFAULTS_FILE if defaults_file is None else defaults_file),
+            **read_env_file(ENV_FILE if env_file is None else env_file, required=False),
+            **(os.environ if overrides is None else overrides),
+        }
 
         log_level = _get(environ, "LOG_LEVEL").upper()
         if log_level not in LOG_LEVELS:

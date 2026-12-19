@@ -200,13 +200,14 @@ if [ -d .git ]; then
 fi
 
 # --- Settings (.env) ---------------------------------------------------------------
-# Every setting lives in the tracked .env file (read by backend/config.py and start.sh).
-# Edit it to override a default.
+# .env.example (tracked) holds the default settings. Your own .env is created from it
+# once and then left alone, so your edits survive re-running this script. Settings
+# missing from an older .env simply fall back to the defaults in .env.example.
 if [ -f .env ]; then
-    echo -e "${GREEN}✅ Settings${NC} found in .env (edit it to override a default)"
+    echo -e "${GREEN}✅ Settings${NC} .env already exists (defaults come from .env.example)"
 else
-    echo -e "${RED}❌ .env is missing${NC} - it holds the settings. Restore it with: git checkout .env"
-    exit 1
+    cp .env.example .env
+    echo -e "${GREEN}✅ Settings${NC} created .env from .env.example (edit it to override a default)"
 fi
 
 echo ""

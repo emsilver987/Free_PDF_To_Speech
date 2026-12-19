@@ -10,7 +10,7 @@ time, in the order submitted.
 http://localhost:5000/api
 ```
 
-The port comes from `BACKEND_PORT` in `.env` (`start.sh` picks the next free port if it is taken).
+The port comes from `BACKEND_PORT` in `.env` (defaults in `.env.example`) (`start.sh` picks the next free port if it is taken).
 
 ## Why clients poll
 

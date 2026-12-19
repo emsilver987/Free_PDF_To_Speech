@@ -43,7 +43,8 @@ logs/
 temp*
 *.log
 
-# Environment (.env itself is tracked: it holds the default settings)
+# Environment: .env is created from .env.example by SETUP.sh and is never committed
+.env
 .env.local
 .env.*.local
 
