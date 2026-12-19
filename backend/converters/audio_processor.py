@@ -46,18 +46,26 @@ class AudioProcessor:
         self.target_loudness_dbfs = target_loudness_dbfs
 
     def process_audio(self, audio_path, speed=1.0, normalize=True, format="mp3"):
-        """Adjust speed, normalize volume and export (MP3 by default).
+        """Post-process audio with speed adjustment and normalization, exported as MP3.
 
-        Without ffmpeg, pydub can't read MP3 or export MP3, so the audio is kept
-        exactly as the synthesizer produced it rather than failing the whole job.
+        Without ffmpeg, or if processing fails for any reason, the original file is
+        returned untouched, so a job never fails just because of post-processing.
 
-        Returns the path of the processed file (the input path if it was kept as is).
+        Args:
+            audio_path: Path to source audio
+            speed: Playback speed multiplier - ignored without ffmpeg
+            normalize: Whether to normalize volume - ignored without ffmpeg
+            format: Output format (mp3 by default) - ignored without ffmpeg
+
+        Returns:
+            Path to the processed file, or the original path if it was kept as is
         """
         audio_path = Path(audio_path)
 
-        if not FFMPEG_AVAILABLE and not (audio_path.suffix.lower() == ".wav" and format == "wav"):
-            logger.warning("ffmpeg not installed - keeping audio as generated "
-                           "(no speed or volume adjustment)")
+        # pydub needs ffmpeg/ffprobe to read or write MP3, so skip processing entirely
+        if not FFMPEG_AVAILABLE:
+            logger.warning("ffmpeg/ffprobe not installed - returning audio as-is (no processing)")
+            logger.info("Audio ready: %s", audio_path)
             return str(audio_path)
 
         output_path = audio_path.parent / f"{audio_path.stem}_processed.{format}"
@@ -65,17 +73,14 @@ class AudioProcessor:
         try:
             sound = AudioSegment.from_file(str(audio_path), format=file_format)
             if speed != 1.0:
-                if FFMPEG_AVAILABLE:
-                    sound = self._adjust_speed(sound, speed)
-                else:
-                    logger.warning("Speed adjustment skipped (ffmpeg not installed)")
+                sound = self._adjust_speed(sound, speed)
             if normalize:
                 sound = self._normalize_volume(sound)
             sound.export(str(output_path), format=format)
         except Exception as e:
-            logger.error("Audio processing failed (%s); falling back to plain conversion", e)
-            sound = AudioSegment.from_file(str(audio_path), format=file_format)
-            sound.export(str(output_path), format=format)
+            logger.error("Audio processing failed: %s", e)
+            logger.info("Falling back to original audio file: %s", audio_path)
+            return str(audio_path)
 
         logger.info("Processed audio saved: %s", output_path)
         return str(output_path)

@@ -1,3 +1,4 @@
+import shutil
 import wave
 from pathlib import Path
 
@@ -6,6 +7,13 @@ from pydub import AudioSegment
 
 from backend.converters import audio_processor as ap_module
 from backend.converters.audio_processor import AudioProcessor, concatenate_audio
+
+
+@pytest.fixture(autouse=True)
+def ffmpeg_present(monkeypatch):
+    """Processing is skipped without ffmpeg; these tests pretend it is there (WAV-to-WAV
+    needs none). Tests of the missing-ffmpeg path set the flag to False themselves."""
+    monkeypatch.setattr(ap_module, "FFMPEG_AVAILABLE", True)
 
 
 @pytest.fixture
@@ -32,6 +40,7 @@ def test_process_audio_without_normalize(ap, make_wav):
     assert AudioSegment.from_file(out, format="wav").dBFS == pytest.approx(before, abs=0.1)
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="MP3 export needs the real ffmpeg")
 def test_default_output_is_mp3(ap, make_wav):
     out = ap.process_audio(make_wav())
     assert Path(out).name == "tone_processed.mp3"
@@ -41,7 +50,7 @@ def test_default_output_is_mp3(ap, make_wav):
 def test_speed_skipped_without_ffmpeg(ap, make_wav, monkeypatch):
     monkeypatch.setattr(ap_module, "FFMPEG_AVAILABLE", False)
     out = ap.process_audio(make_wav(seconds=1.0), speed=2.0, format="wav")
-    assert len(AudioSegment.from_file(out, format="wav")) == pytest.approx(1000, abs=10)
+    assert len(AudioSegment.from_file(out, format="wav")) == pytest.approx(1000, abs=10)   # not sped up
 
 
 def test_adjust_speed_shortens_audio(ap):
@@ -75,17 +84,17 @@ def test_normalize_already_at_target_returns_same(ap):
     assert ap._normalize_volume(sound) is sound
 
 
-def test_fallback_conversion_when_processing_fails(ap, make_wav, monkeypatch):
+def test_failed_processing_returns_the_original_audio(ap, make_wav, monkeypatch):
+    src = make_wav()
     monkeypatch.setattr(ap, "_normalize_volume", lambda s: (_ for _ in ()).throw(RuntimeError("boom")))
-    out = ap.process_audio(make_wav(), format="wav")
-    assert Path(out).exists()
+    assert ap.process_audio(src, format="wav") == str(src)
+    assert not (src.parent / "tone_processed.wav").exists()
 
 
-def test_fallback_failure_raises(ap, tmp_path):
+def test_undecodable_audio_is_returned_as_is_not_an_error(ap, tmp_path):
     bad = tmp_path / "broken.wav"
     bad.write_bytes(b"not audio")
-    with pytest.raises(Exception):
-        ap.process_audio(bad, format="wav")
+    assert ap.process_audio(bad, format="wav") == str(bad)
 
 
 def test_without_ffmpeg_audio_is_kept_as_generated(ap, tmp_path, monkeypatch):
@@ -96,10 +105,11 @@ def test_without_ffmpeg_audio_is_kept_as_generated(ap, tmp_path, monkeypatch):
     assert mp3.read_bytes() == b"not decodable without ffmpeg"
 
 
-def test_without_ffmpeg_wav_is_still_processed(ap, make_wav, monkeypatch):
+def test_without_ffmpeg_even_wav_is_returned_as_is(ap, make_wav, monkeypatch):
     monkeypatch.setattr(ap_module, "FFMPEG_AVAILABLE", False)
-    out = ap.process_audio(make_wav(), format="wav")
-    assert Path(out).name == "tone_processed.wav"
+    src = make_wav()
+    assert ap.process_audio(src, speed=1.5, format="wav") == str(src)
+    assert not (src.parent / "tone_processed.wav").exists()
 
 
 # --- joining parts ------------------------------------------------------------------
