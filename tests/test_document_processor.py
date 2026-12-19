@@ -230,3 +230,36 @@ def test_docx_merged_cells_are_read_once(dp, tmp_path):
     path = tmp_path / "merged.docx"
     doc.save(path)
     assert dp.extract_text(path) == "Quarterly results\nQ1, 10, 20\n30, 40"
+
+
+def test_page_breaks_survive_the_whitespace_tidy(dp, tmp_path):
+    path = tmp_path / "pages.txt"
+    path.write_text("Page  one.\n\n\n\n  \fPage two.  \f\fPage four.", encoding="utf-8")
+    assert dp.extract_text(path).split("\f") == ["Page one.", "Page two.", "", "Page four."]
+
+
+def test_a_document_of_only_page_breaks_has_no_readable_text(dp, tmp_path):
+    path = tmp_path / "blank.txt"
+    path.write_text("\f \f\n\f", encoding="utf-8")
+    with pytest.raises(ValueError, match="No readable text"):
+        dp.extract_text(path)
+
+
+def test_a_multipage_pdf_is_cleaned_end_to_end(dp, tmp_path):
+    import fitz
+
+    from backend.converters.text_cleanup import clean_text
+
+    doc = fitz.open()
+    for i in range(1, 5):
+        page = doc.new_page()
+        page.insert_text((72, 40), "THE REPORT")
+        page.insert_text((72, 100), f"Body paragraph number {i}, e.g. an example [{i}].")
+        page.insert_text((72, 800), f"Page {i}")
+    path = tmp_path / "report.pdf"
+    doc.save(path)
+    doc.close()
+
+    cleaned = clean_text(dp.extract_text(path))
+    assert "THE REPORT" not in cleaned and "Page " not in cleaned and "[" not in cleaned
+    assert "Body paragraph number 3, for example an example." in cleaned

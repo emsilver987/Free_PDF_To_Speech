@@ -14,6 +14,7 @@ import shutil
 from pathlib import Path
 
 from .pdf_processor import PDFProcessor
+from .text_cleanup import PAGE_BREAK
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,10 @@ class DocumentProcessor:
         return cls.extension_of(filename) in SUPPORTED_EXTENSIONS
 
     def extract_text(self, file_path):
-        """Return the readable text of a document, raising if none is found"""
+        """Return the readable text of a document, raising if none is found.
+
+        PDF/ebook pages (and any form feeds in a text file) stay separated by PAGE_BREAK.
+        """
         ext = self.extension_of(file_path)
 
         if ext in FITZ_EXTENSIONS:
@@ -82,7 +86,7 @@ class DocumentProcessor:
             raise UnsupportedFormatError(f"Unsupported file type: .{ext}")
 
         text = _tidy_whitespace(text)
-        if not text:
+        if not text.replace(PAGE_BREAK, "").strip():
             raise ValueError("No readable text found in document")
         return text
 
@@ -213,6 +217,13 @@ def html_to_text(html):
 
 
 def _tidy_whitespace(text):
-    lines = [re.sub(r"[ \t ]+", " ", line).strip() for line in text.splitlines()]
-    text = "\n".join(lines)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    """Normalise spaces and blank lines page by page, keeping the PAGE_BREAK markers
+
+    (str.splitlines() would treat a form feed as a line break and lose them).
+    """
+    return PAGE_BREAK.join(_tidy_page(page) for page in text.split(PAGE_BREAK)).strip(PAGE_BREAK + " \n")
+
+
+def _tidy_page(page):
+    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in page.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()

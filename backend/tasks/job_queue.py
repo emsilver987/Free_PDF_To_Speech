@@ -85,9 +85,9 @@ def hash_stream(stream):
     return digest.hexdigest()
 
 
-def conversion_fingerprint(content_hash, engine, voice, speed):
+def conversion_fingerprint(content_hash, engine, voice, speed, cleanup):
     """Identifies one conversion: the same document with the same settings gives the same audio"""
-    settings = f"{content_hash}|{engine}|{voice or 'default'}|{speed:.2f}"
+    settings = f"{content_hash}|{engine}|{voice or 'default'}|{speed:.2f}|cleanup={int(cleanup)}"
     return hashlib.sha256(settings.encode()).hexdigest()
 
 
@@ -211,7 +211,8 @@ class JobQueue:
         dict: filename, job_id, duplicate (True if an existing job was found), status
         (that job's status) and a message for the user.
         """
-        fingerprint = conversion_fingerprint(hash_stream(stream), engine, voice, speed)
+        fingerprint = conversion_fingerprint(hash_stream(stream), engine, voice, speed,
+                                             self.settings.text_cleanup)
 
         with self._lock:
             existing = self.find_by_fingerprint(fingerprint)

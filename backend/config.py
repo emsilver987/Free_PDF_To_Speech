@@ -69,6 +69,19 @@ def _number(env, key, kind, minimum=None, maximum=None):
     return value
 
 
+_TRUE = ("true", "yes", "on", "1")
+_FALSE = ("false", "no", "off", "0")
+
+
+def _boolean(env, key):
+    raw = _get(env, key)
+    if raw.lower() in _TRUE:
+        return True
+    if raw.lower() in _FALSE:
+        return False
+    raise ConfigError(f"{key} must be true or false, got {raw!r}")
+
+
 def _path(env, key):
     raw = _get(env, key)
     if not raw:
@@ -94,6 +107,7 @@ class Settings:
     tts_max_retries: int
     tts_backoff_base_seconds: float
     tts_backoff_max_seconds: float
+    text_cleanup: bool
     ocr_scale: float
     target_loudness_dbfs: float
     system_tts_rate: int
@@ -137,6 +151,7 @@ class Settings:
             tts_max_retries=_number(environ, "TTS_MAX_RETRIES", int, minimum=0),
             tts_backoff_base_seconds=backoff_base,
             tts_backoff_max_seconds=_number(environ, "TTS_BACKOFF_MAX_SECONDS", float, minimum=backoff_base),
+            text_cleanup=_boolean(environ, "TEXT_CLEANUP"),
             ocr_scale=_number(environ, "OCR_SCALE", float, minimum=0.5),
             target_loudness_dbfs=_number(environ, "TARGET_LOUDNESS_DBFS", float, maximum=0),
             system_tts_rate=_number(environ, "SYSTEM_TTS_RATE", int, minimum=50),

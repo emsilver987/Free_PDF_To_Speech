@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .audio_processor import AudioProcessor
 from .document_processor import DocumentProcessor
+from .text_cleanup import clean_text, flatten_pages
 from .tts_engine import TTSEngine
 
 logger = logging.getLogger(__name__)
@@ -13,6 +14,11 @@ logger = logging.getLogger(__name__)
 STAGE_EXTRACTING = "extracting"
 STAGE_SYNTHESIZING = "synthesizing"
 STAGE_FINISHING = "finishing_audio"
+
+
+def _language(engine, voice):
+    """Language code of the voice: a Google voice id is one; system voices are assumed English"""
+    return voice.lower() if engine == "gtts" and voice and voice != "default" else "en"
 
 
 def convert_document(file_path, engine, voice, speed, output_dir, settings, on_progress=None):
@@ -27,6 +33,7 @@ def convert_document(file_path, engine, voice, speed, output_dir, settings, on_p
     report(STAGE_EXTRACTING)
     logger.info("Extracting text from %s", file_path)
     text = DocumentProcessor(ocr_scale=settings.ocr_scale).extract_text(file_path)
+    text = clean_text(text, _language(engine, voice)) if settings.text_cleanup else flatten_pages(text)
 
     audio_path = TTSEngine(settings).synthesize(
         text, engine=engine, voice=voice, output_dir=output_dir,

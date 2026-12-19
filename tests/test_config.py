@@ -95,6 +95,23 @@ def test_invalid_values_are_rejected_with_the_setting_name(key, value, fragment)
         Settings.from_env({key: value})
 
 
+@pytest.mark.parametrize("value, expected", [
+    ("true", True), ("True", True), ("yes", True), ("on", True), ("1", True),
+    ("false", False), ("FALSE", False), ("no", False), ("off", False), ("0", False),
+])
+def test_text_cleanup_accepts_the_usual_spellings_of_a_boolean(value, expected):
+    assert Settings.from_env({"TEXT_CLEANUP": value}).text_cleanup is expected
+
+
+def test_text_cleanup_is_on_by_default():
+    assert Settings.from_env({}).text_cleanup is True
+
+
+def test_text_cleanup_rejects_anything_else():
+    with pytest.raises(ConfigError, match="TEXT_CLEANUP must be true or false, got 'maybe'"):
+        Settings.from_env({"TEXT_CLEANUP": "maybe"})
+
+
 # --- the tracked defaults must never hold private values ---------------------------------------
 
 def test_env_is_ignored_and_example_is_tracked():

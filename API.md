@@ -97,7 +97,7 @@ has a `duplicate` flag and the `status` of the job it refers to:
 | `true` | `completed` | The same conversion already finished and its audio is still on disk. Nothing was processed again; download it with the returned `job_id` |
 
 A previous *failed* job doesn't count: submitting again retries it. Changing the engine,
-voice or speed is a different conversion and is queued. A job whose folder was deleted by
+voice, speed or the `TEXT_CLEANUP` setting is a different conversion and is queued. A job whose folder was deleted by
 hand no longer counts either.
 
 **Response** — `202` if at least one job was queued, otherwise `200`:
@@ -169,9 +169,10 @@ system engine; see `/api/health`.)
 ## How a conversion works
 
 1. **Extract** the text (PDF/ebook via PyMuPDF with OCR fallback, Office, HTML/Markdown, images via OCR).
-2. **Chunk** it at paragraph, then sentence, then word boundaries into pieces of at most `TTS_CHUNK_CHARS` characters.
-3. **Synthesize** each chunk. A chunk that fails with a rate limit or network error is retried up to `TTS_MAX_RETRIES` times, waiting `TTS_BACKOFF_BASE_SECONDS`, then double that, and so on (capped at `TTS_BACKOFF_MAX_SECONDS`, plus up to 25% random jitter). If it still fails the job fails with a message naming the chunk.
-4. **Join** the audio parts, then adjust speed and normalize volume (needs ffmpeg) and export MP3.
+2. **Clean** it (`TEXT_CLEANUP`): page numbers, running headers/footers, citation brackets, footnote marks and hyphenation breaks are removed, and English abbreviations are spelled out.
+3. **Chunk** it at paragraph, then sentence, then word boundaries into pieces of at most `TTS_CHUNK_CHARS` characters.
+4. **Synthesize** each chunk. A chunk that fails with a rate limit or network error is retried up to `TTS_MAX_RETRIES` times, waiting `TTS_BACKOFF_BASE_SECONDS`, then double that, and so on (capped at `TTS_BACKOFF_MAX_SECONDS`, plus up to 25% random jitter). If it still fails the job fails with a message naming the chunk.
+5. **Join** the audio parts, then adjust speed and normalize volume (needs ffmpeg) and export MP3.
 
 ## Errors
 
