@@ -27,10 +27,15 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 ### ⚙️ Multiple TTS Engines
 - **Google TTS** - Online, high quality, multiple languages
 - **System TTS** - Offline, fast, Windows/macOS/Linux compatible
+- **Text cleanup** - before reading aloud, page numbers, running headers/footers, citation
+  brackets like `[12]`, footnote marks and hyphenation breaks are removed, and (English only)
+  abbreviations like "e.g." and "Dr." are spelled out; turn it off with `TEXT_CLEANUP=false`
 - **Chunked synthesis** - text is split at paragraph/sentence boundaries before it is sent
   to the engine, so long books work
 - **Rate-limit handling** - a chunk that is rate limited (or hits a network error) is retried
   with exponential backoff before the job gives up
+- **Resume from where it stopped** - finished audio parts are kept, so a job that fails at part
+  90 of 100 (or is interrupted by a restart) only redoes the missing parts
 
 ### 📄 Supported File Types
 
@@ -240,9 +245,14 @@ Every conversion gets its own folder in `jobs/` (at the project root, git-ignore
 jobs/<job_id>/
 ├── job.json        # status, settings, progress, timings and a fingerprint of the conversion
 ├── report.pdf      # the original document you uploaded
-└── report.mp3      # the finished audio (named after the document)
+├── report.mp3      # the finished audio (named after the document)
+└── parts/          # only while unfinished: the audio parts completed so far (see below)
 ```
 
+- Audio is made in parts. The finished ones are kept in `parts/` for as long as the job is
+  unfinished or failed; running or restarting the job reuses them and synthesizes only what is
+  missing (the Jobs tab shows how many parts were reused). They are only reused if the text,
+  voice, engine and `TTS_CHUNK_CHARS` are unchanged, and are deleted once the audio is joined.
 - The **Jobs** tab lists everything in `jobs/`, including conversions from earlier sessions.
 - Jobs that were still queued, or interrupted mid-conversion, **resume automatically**
   when the server starts again.
@@ -305,6 +315,7 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 │   ├── converters/
 │   │   ├── document_processor.py   # Picks an extractor per file type
 │   │   ├── pdf_processor.py        # PDF/ebook extraction + OCR
+│   │   ├── text_cleanup.py         # Removes page furniture, citations, footnote marks
 │   │   ├── chunking.py             # Splits text at natural boundaries
 │   │   ├── backoff.py              # Exponential-backoff retries
 │   │   ├── tts_engine.py           # Engines (Google, system) + chunked synthesis
@@ -312,7 +323,7 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 │   │   └── pipeline.py             # Extract → chunk → speak → post-process
 │   ├── frontend_server.py          # Serves the UI + its config.js (used by start.sh)
 │   └── tasks/
-│       └── job_queue.py            # Persistent jobs, worker, duplicate check, ETA
+│       └── job_queue.py            # Persistent jobs, worker, duplicate check, ETA, resume
 ├── frontend/
 │   ├── index.html                  # Web UI (no build required)
 │   └── app.js                      # UI behaviour and input validation
@@ -356,6 +367,7 @@ server at start-up with a message naming it.
 | `MAX_UPLOAD_MB` | `100` | Upload limit per request |
 | `DEFAULT_ENGINE` | `gtts` | Engine used when none is given |
 | `SPEED_MIN` / `SPEED_MAX` / `DEFAULT_SPEED` | `0.5` / `2.0` / `1.0` | Allowed speed range (the UI slider follows it) |
+| `TEXT_CLEANUP` | `true` | Clean extracted text before reading it aloud (see below) |
 | `TTS_CHUNK_CHARS` | `1000` | Size of the text pieces sent to the TTS engine |
 | `TTS_MAX_RETRIES` | `5` | Retries per piece on a rate limit or network error |
 | `TTS_BACKOFF_BASE_SECONDS` | `2` | First wait; doubles each retry (2, 4, 8, 16, 32 s) |
@@ -363,6 +375,19 @@ server at start-up with a message naming it.
 | `OCR_SCALE` | `1.7` | Render scale for OCR of scanned pages |
 | `TARGET_LOUDNESS_DBFS` | `-20` | Volume normalization target |
 | `SYSTEM_TTS_RATE` / `SYSTEM_TTS_VOLUME` | `150` / `0.9` | System voice speed (words/min) and volume |
+
+### Text cleanup
+
+With `TEXT_CLEANUP=true` the extracted text is tidied before it is chunked and spoken. PDFs and
+ebooks keep their page boundaries through extraction, which is how running headers and footers
+(a short line at the top or bottom of at least 40% of the pages, and at least 3) are found.
+Removed: those headers/footers, page numbers (`12`, `- 12 -`, `Page 12 of 340`, roman numerals on
+their own at a page edge), citation brackets (`[12]`, `[1, 2]`, `[3-5]`), superscript footnote marks
+after words, and hyphenation breaks (`exam-` / `ple` becomes `example`). For English voices
+`e.g.`, `i.e.`, `etc.`, `vs.`, `Dr.`, `Mr.`, `Mrs.`, `Ms.`, `Prof.` and `Fig.` are spelled out.
+Rules are deliberately narrow, and if cleanup would leave nothing the original text is used. How
+much was removed is logged. Switching the setting counts as a different conversion, so a file
+converted with cleanup on is converted again (not reused) after you turn it off.
 
 ### Logging
 

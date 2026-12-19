@@ -6,6 +6,8 @@ import fitz  # PyMuPDF
 import pytesseract
 from PIL import Image
 
+from .text_cleanup import PAGE_BREAK
+
 logger = logging.getLogger(__name__)
 
 
@@ -16,7 +18,7 @@ class PDFProcessor:
         self.ocr_scale = ocr_scale
 
     def extract_text(self, pdf_path):
-        """All text of the document; pages with no text layer are read with OCR"""
+        """All text of the document, pages separated by PAGE_BREAK; pages with no text layer are read with OCR"""
         doc = fitz.open(pdf_path)
         all_text = []
 
@@ -32,7 +34,8 @@ class PDFProcessor:
         finally:
             doc.close()
 
-        return "\n".join(all_text)
+        # Page breaks are kept (as form feeds) so cleanup can find running headers and footers
+        return PAGE_BREAK.join(all_text)
 
     def _ocr_page(self, page):
         """OCR a single page"""

@@ -36,7 +36,8 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
-from ..converters.pipeline import STAGE_FINISHING, STAGE_SYNTHESIZING, convert_document
+from ..converters.pipeline import PARTS_DIR, STAGE_FINISHING, STAGE_SYNTHESIZING, convert_document
+from ..converters.tts_engine import INFLIGHT
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +86,9 @@ def hash_stream(stream):
     return digest.hexdigest()
 
 
-def conversion_fingerprint(content_hash, engine, voice, speed):
+def conversion_fingerprint(content_hash, engine, voice, speed, cleanup):
     """Identifies one conversion: the same document with the same settings gives the same audio"""
-    settings = f"{content_hash}|{engine}|{voice or 'default'}|{speed:.2f}"
+    settings = f"{content_hash}|{engine}|{voice or 'default'}|{speed:.2f}|cleanup={int(cleanup)}"
     return hashlib.sha256(settings.encode()).hexdigest()
 
 
@@ -211,7 +212,8 @@ class JobQueue:
         dict: filename, job_id, duplicate (True if an existing job was found), status
         (that job's status) and a message for the user.
         """
-        fingerprint = conversion_fingerprint(hash_stream(stream), engine, voice, speed)
+        fingerprint = conversion_fingerprint(hash_stream(stream), engine, voice, speed,
+                                             self.settings.text_cleanup)
 
         with self._lock:
             existing = self.find_by_fingerprint(fingerprint)
@@ -302,8 +304,9 @@ class JobQueue:
 
     @staticmethod
     def _remove_partial_output(folder):
-        """Delete what an interrupted conversion left behind (audio parts, raw synthesizer output)"""
-        for leftover in [*folder.glob(".parts-*"), *folder.glob("speech_*")]:
+        """Delete what an interrupted conversion left half-done: the part being written and raw
+        synthesizer output. Finished audio parts in parts/ are kept so the job can resume from them."""
+        for leftover in [*folder.glob(".parts-*"), folder / PARTS_DIR / INFLIGHT, *folder.glob("speech_*")]:
             if leftover.is_dir():
                 shutil.rmtree(leftover, ignore_errors=True)
             else:
@@ -318,7 +321,9 @@ class JobQueue:
                         if j.get("status") == JobStatus.COMPLETED.value and j.get("engine") == engine
                         and j.get("text_chars") and j.get("synthesis_seconds")]
         finished.sort(key=lambda j: j.get("completed_at") or j.get("created_at") or "", reverse=True)
-        rates = [j["text_chars"] / j["synthesis_seconds"] for j in finished[:LEARN_FROM_LAST_N_JOBS]]
+        # characters synthesized in that run: parts resumed from an earlier run took no time in it
+        rates = [(j["text_chars"] - j.get("chars_resumed", 0)) / j["synthesis_seconds"]
+                 for j in finished[:LEARN_FROM_LAST_N_JOBS] if j["text_chars"] > j.get("chars_resumed", 0)]
         if rates:
             return statistics.median(rates)
         return DEFAULT_CHARS_PER_SECOND.get(engine, FALLBACK_CHARS_PER_SECOND)
@@ -339,11 +344,12 @@ class JobQueue:
         started_at = _now()
         self.update_job(job_id, {"status": JobStatus.PROCESSING.value, "stage": None, "error": None,
                                  "started_at": started_at.isoformat(), "notice": None,
-                                 "chunks_done": None, "chunks_total": None})
+                                 "chunks_done": None, "chunks_total": None,
+                                 "chars_resumed": 0, "resumed_parts": 0})
         timings = {}
 
         def on_progress(stage, text_chars=None, chunks_done=None, chunks_total=None,
-                        chars_done=0, notice=None):
+                        chars_done=0, notice=None, chars_resumed=0, chunks_resumed=0):
             updates = {"stage": stage}
             if stage == STAGE_FINISHING:
                 timings["synthesis_finished"] = _now()
@@ -352,16 +358,19 @@ class JobQueue:
                 timings.setdefault("synthesis_started", now)
                 elapsed = (now - started_at).total_seconds()
                 synthesis_elapsed = (now - timings["synthesis_started"]).total_seconds()
-                if chars_done and synthesis_elapsed > 0:
+                done_this_run = chars_done - chars_resumed   # parts kept from an earlier run took no time now
+                if done_this_run > 0 and synthesis_elapsed > 0:
                     # Measured speed on this very document beats the historical average
                     remaining = (FIXED_OVERHEAD_SECONDS
-                                 + (text_chars - chars_done) * synthesis_elapsed / chars_done)
+                                 + (text_chars - chars_done) * synthesis_elapsed / done_this_run)
                 else:
-                    remaining = self.estimate_remaining_seconds(job_data["engine"], text_chars)
+                    remaining = self.estimate_remaining_seconds(job_data["engine"], text_chars - chars_resumed)
                 updates.update({
                     "text_chars": text_chars,
                     "chunks_done": chunks_done,
                     "chunks_total": chunks_total,
+                    "chars_resumed": chars_resumed,
+                    "resumed_parts": chunks_resumed,
                     "notice": notice,
                     "estimated_seconds": round(elapsed + remaining, 1),
                 })

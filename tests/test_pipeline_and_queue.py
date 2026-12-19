@@ -17,7 +17,7 @@ from backend.tasks.job_queue import JobQueue
 def fake_engines(monkeypatch):
     calls = {}
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         calls["synth"] = (text, engine, voice, output_dir)
         on_progress(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
         on_progress(chunks_done=1, chunks_total=1, chars_done=len(text), notice=None)
@@ -55,6 +55,56 @@ def test_convert_document_runs_all_stages(tmp_path, settings, fake_engines):
     assert not (tmp_path / "speech_raw.mp3").exists()
 
 
+@pytest.fixture
+def spoken_text(monkeypatch):
+    """Records the text handed to the TTS engine"""
+    seen = {}
+
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
+        seen["text"] = text
+        raw = Path(output_dir) / "speech_raw.mp3"
+        raw.write_bytes(b"raw")
+        return str(raw)
+
+    monkeypatch.setattr(pipeline.TTSEngine, "synthesize", fake_synth)
+    monkeypatch.setattr(pipeline.AudioProcessor, "process_audio", lambda self, path, speed: path)
+    return seen
+
+
+PAGED = "Running Head\nIntro, e.g. apples [4].\n- 1 -\fRunning Head\nMore text, etc.\n- 2 -\fRunning Head\nEnd.\n- 3 -"
+
+
+def test_text_is_cleaned_before_it_is_spoken(tmp_path, make_settings, spoken_text):
+    src = tmp_path / "doc.txt"
+    src.write_text(PAGED)
+    pipeline.convert_document(src, "system", None, 1.0, tmp_path, make_settings(TEXT_CLEANUP="true"))
+    assert spoken_text["text"] == "Intro, for example apples.\n\nMore text, et cetera.\n\nEnd."
+    assert "\f" not in spoken_text["text"]
+
+
+def test_with_cleanup_off_the_text_is_spoken_as_extracted_but_without_page_breaks(
+        tmp_path, make_settings, spoken_text):
+    src = tmp_path / "doc.txt"
+    src.write_text(PAGED)
+    pipeline.convert_document(src, "system", None, 1.0, tmp_path, make_settings(TEXT_CLEANUP="false"))
+    assert "Running Head" in spoken_text["text"] and "[4]" in spoken_text["text"]
+    assert "\f" not in spoken_text["text"]
+
+
+@pytest.mark.parametrize("engine, voice, language", [
+    ("gtts", "es", "es"), ("gtts", "FR", "fr"), ("gtts", None, "en"), ("gtts", "default", "en"),
+    ("system", "gmw/en-us", "en"), ("system", None, "en"),
+])
+def test_the_voice_decides_the_cleanup_language(tmp_path, make_settings, monkeypatch, spoken_text,
+                                                engine, voice, language):
+    seen = []
+    monkeypatch.setattr(pipeline, "clean_text", lambda text, lang: seen.append(lang) or text)
+    src = tmp_path / "doc.txt"
+    src.write_text("hello")
+    pipeline.convert_document(src, engine, voice, 1.0, tmp_path, make_settings())
+    assert seen == [language]
+
+
 def test_convert_document_without_progress_callback(tmp_path, settings, fake_engines):
     src = tmp_path / "doc.txt"
     src.write_text("Hi")
@@ -67,7 +117,7 @@ def test_convert_document_keeps_audio_when_unprocessed(tmp_path, settings, monke
     src.write_text("Hi")
     raw = tmp_path / "speech.mp3"
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         raw.write_bytes(b"raw")
         return str(raw)
 
@@ -395,13 +445,24 @@ def test_hash_stream_rewinds_and_fingerprint_depends_on_every_input():
     stream = io.BytesIO(b"x" * (jq_module.HASH_BLOCK_BYTES + 5))
     assert jq_module.hash_stream(stream) == jq_module.hash_stream(stream)
     assert stream.tell() == 0
-    base = jq_module.conversion_fingerprint("h", "gtts", None, 1.0)
-    assert base == jq_module.conversion_fingerprint("h", "gtts", "default", 1.0)
-    assert base == jq_module.conversion_fingerprint("h", "gtts", None, 1.001)   # compared to 2 decimals
-    assert len({base, jq_module.conversion_fingerprint("h2", "gtts", None, 1.0),
-                jq_module.conversion_fingerprint("h", "system", None, 1.0),
-                jq_module.conversion_fingerprint("h", "gtts", "fr", 1.0),
-                jq_module.conversion_fingerprint("h", "gtts", None, 1.5)}) == 5
+    fp = jq_module.conversion_fingerprint
+    base = fp("h", "gtts", None, 1.0, True)
+    assert base == fp("h", "gtts", "default", 1.0, True)
+    assert base == fp("h", "gtts", None, 1.001, True)   # compared to 2 decimals
+    assert len({base, fp("h2", "gtts", None, 1.0, True), fp("h", "system", None, 1.0, True),
+                fp("h", "gtts", "fr", 1.0, True), fp("h", "gtts", None, 1.5, True),
+                fp("h", "gtts", None, 1.0, False)}) == 6   # cleanup on/off is a different conversion
+
+
+def test_toggling_text_cleanup_is_a_new_conversion(tmp_path, make_settings, monkeypatch):
+    monkeypatch.setattr(JobQueue, "_worker", lambda self: None)
+    jobs = str(tmp_path / "jobs")
+    on = JobQueue(jobs, make_settings(JOBS_DIR=jobs, TEXT_CLEANUP="true"), resume=False)
+    first = submit(on)
+    off = JobQueue(jobs, make_settings(JOBS_DIR=jobs, TEXT_CLEANUP="false"), resume=False)
+    second = submit(off)
+    assert first["duplicate"] is False and second["duplicate"] is False
+    assert submit(off)["duplicate"] is True
 
 
 # --- resume after restart ----------------------------------------------------------

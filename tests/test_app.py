@@ -17,7 +17,7 @@ def stub_speech(monkeypatch):
     gate = threading.Event()   # clear it to hold a conversion "in progress"
     gate.set()
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, parts_dir=None):
         on_progress(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
         gate.wait(5)
         spoken.append((text, engine, voice))
