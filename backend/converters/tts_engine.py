@@ -1,12 +1,30 @@
-"""TTS engine abstraction supporting multiple providers"""
+"""Text-to-speech engines.
 
-from gtts import gTTS
-import pyttsx3
-from pathlib import Path
+Text is split into chunks before synthesis. Each chunk is synthesized on its own,
+retried with exponential backoff when the engine rate-limits or the network drops,
+and the resulting audio parts are joined into one file.
+"""
+
 import logging
+import shutil
+import tempfile
 import uuid
+from pathlib import Path
+
+import pyttsx3
+from gtts import gTTS, gTTSError
+
+from .audio_processor import concatenate_audio
+from .backoff import call_with_backoff
+from .chunking import split_text
 
 logger = logging.getLogger(__name__)
+
+HTTP_TOO_MANY_REQUESTS = 429
+
+
+class TTSError(RuntimeError):
+    """Speech synthesis failed (after any retries)"""
 
 
 def _voice_languages(voice):
@@ -39,136 +57,176 @@ def pick_english_voice(voices):
     return min(ranked)[2] if ranked else None
 
 
-class TTSEngine:
-    """Unified interface for multiple TTS engines"""
-    
-    def __init__(self):
-        self.engines = {
-            "gtts": self._gtts,
-            "system": self._pyttsx3,
-            # "elevenlabs": self._elevenlabs,  # TODO: requires API key
-            # "coqui": self._coqui_tts,  # TODO: requires model download
-        }
-    
-    def get_voices(self, engine="gtts"):
-        """Get available voices for an engine"""
-        if engine == "gtts":
-            return [
-                {"id": "en", "name": "English (Google TTS)", "lang": "en", "default": True},
-                {"id": "es", "name": "Spanish", "lang": "es"},
-                {"id": "fr", "name": "French", "lang": "fr"},
-                {"id": "de", "name": "German", "lang": "de"},
-                {"id": "it", "name": "Italian", "lang": "it"},
-                {"id": "pt", "name": "Portuguese", "lang": "pt"},
-                {"id": "ja", "name": "Japanese", "lang": "ja"},
-            ]
-        
-        elif engine == "system":
-            try:
-                engine_obj = pyttsx3.init()
-                voices = engine_obj.getProperty("voices")
-                if voices:
-                    english = pick_english_voice(voices)
-                    return [
-                        {
-                            "id": v.id,
-                            "name": v.name,
-                            "lang": (_voice_languages(v) or [""])[0],
-                            "gender": getattr(v, "gender", "unknown"),
-                            "default": v is english,
-                        }
-                        for v in voices
-                    ]
-            except Exception as e:
-                logger.error(f"Failed to get system voices: {str(e)}")
-            
-            # Fallback for system TTS if detection fails
-            return [
-                {"id": "default", "name": "System Default Voice", "default": True}
-            ]
-        
-        return []
-    
-    def synthesize(self, text, engine="gtts", voice=None, output_dir=None):
-        """
-        Synthesize text to speech
-        
-        Args:
-            text: Text to convert
-            engine: TTS engine (gtts, system, elevenlabs, coqui)
-            voice: Voice ID or language code
-            output_dir: Directory to save output
-            
-        Returns:
-            Path to generated audio file
-        """
-        if output_dir is None:
-            output_dir = Path("outputs")
-        
-        output_dir = Path(output_dir)
-        output_dir.mkdir(exist_ok=True)
-        
-        if engine not in self.engines:
-            raise ValueError(f"Unknown engine: {engine}")
-        
-        return self.engines[engine](text, voice, output_dir)
-    
-    def _gtts(self, text, voice=None, output_dir=None):
-        """Google TTS synthesis"""
-        # Use provided voice/lang, or default to English
+class GoogleTTS:
+    """Google Translate's text-to-speech: online, MP3 output, rate limited"""
+
+    id = "gtts"
+    label = "Google TTS (Online, High Quality)"
+    extension = "mp3"
+    retry_on = (gTTSError,)   # gTTS wraps every HTTP and network failure in this
+
+    VOICES = [
+        {"id": "en", "name": "English (Google TTS)", "lang": "en", "default": True},
+        {"id": "es", "name": "Spanish", "lang": "es"},
+        {"id": "fr", "name": "French", "lang": "fr"},
+        {"id": "de", "name": "German", "lang": "de"},
+        {"id": "it", "name": "Italian", "lang": "it"},
+        {"id": "pt", "name": "Portuguese", "lang": "pt"},
+        {"id": "ja", "name": "Japanese", "lang": "ja"},
+    ]
+
+    def voices(self):
+        return [dict(v) for v in self.VOICES]
+
+    def synthesize_chunk(self, text, voice, output_file):
         lang = voice if voice and voice != "default" else "en"
-        output_file = Path(output_dir) / f"speech_{uuid.uuid4()}.mp3"
-        
+        gTTS(text, lang=lang, slow=False).save(str(output_file))
+
+
+class SystemTTS:
+    """The operating system's speech engine via pyttsx3: offline, WAV output"""
+
+    id = "system"
+    label = "System TTS (Offline, Fast)"
+    extension = "wav"
+    retry_on = ()   # local synthesis: a failure won't go away by waiting
+
+    def __init__(self, rate=150, volume=0.9):
+        self.rate = rate
+        self.volume = volume
+
+    def voices(self):
         try:
-            tts = gTTS(text, lang=lang, slow=False)
-            tts.save(str(output_file))
-            logger.info(f"Generated speech: {output_file} (lang: {lang})")
-            return str(output_file)
+            voices = pyttsx3.init().getProperty("voices")
+            if voices:
+                english = pick_english_voice(voices)
+                return [
+                    {
+                        "id": v.id,
+                        "name": v.name,
+                        "lang": (_voice_languages(v) or [""])[0],
+                        "gender": getattr(v, "gender", "unknown"),
+                        "default": v is english,
+                    }
+                    for v in voices
+                ]
         except Exception as e:
-            logger.error(f"gTTS failed: {str(e)}")
-            raise
-    
-    def _pyttsx3(self, text, voice=None, output_dir=None):
-        """System TTS (Windows/macOS/Linux)"""
-        output_file = Path(output_dir) / f"speech_{uuid.uuid4()}.wav"
-        
+            logger.error("Failed to get system voices: %s", e)
+        return [{"id": "default", "name": "System Default Voice", "default": True}]
+
+    def synthesize_chunk(self, text, voice, output_file):
+        engine = pyttsx3.init()
+
+        # Use the requested voice; otherwise English (the OS default isn't always English)
+        if not voice or voice == "default":
+            english = pick_english_voice(engine.getProperty("voices") or [])
+            voice = english.id if english else None
+        if voice:
+            try:
+                engine.setProperty("voice", voice)
+            except Exception as e:
+                logger.warning("Could not set voice %s, using default: %s", voice, e)
+
+        engine.setProperty("rate", self.rate)
+        engine.setProperty("volume", self.volume)
+        engine.save_to_file(text, str(output_file))
+        engine.runAndWait()
+
+
+def _describe_failure(label, error):
+    """Plain-language cause for the user: a rate limit, or just a failed request"""
+    status = getattr(getattr(error, "rsp", None), "status_code", None)
+    if status == HTTP_TOO_MANY_REQUESTS:
+        return f"{label} is rate limiting requests"
+    return f"{label} request failed"
+
+
+class TTSEngine:
+    """The available engines, with chunked and retried synthesis"""
+
+    def __init__(self, settings):
+        self.settings = settings
+        engines = (GoogleTTS(), SystemTTS(settings.system_tts_rate, settings.system_tts_volume))
+        self._engines = {engine.id: engine for engine in engines}
+
+    def engines(self):
+        return [{"id": e.id, "label": e.label} for e in self._engines.values()]
+
+    def _engine(self, engine_id):
         try:
-            engine = pyttsx3.init()
-            
-            # Use the requested voice; otherwise English (the OS default isn't always English)
-            if not voice or voice == "default":
-                english = pick_english_voice(engine.getProperty("voices") or [])
-                voice = english.id if english else None
-            if voice:
-                try:
-                    engine.setProperty("voice", voice)
-                except Exception as e:
-                    logger.warning(f"Could not set voice {voice}, using default: {str(e)}")
-            
-            # Configure speech rate
-            engine.setProperty("rate", 150)  # Words per minute
-            engine.setProperty("volume", 0.9)
-            
-            # Save to file
-            engine.save_to_file(text, str(output_file))
-            engine.runAndWait()
-            
-            logger.info(f"Generated speech: {output_file}")
-            return str(output_file)
-        except Exception as e:
-            logger.error(f"pyttsx3 failed: {str(e)}")
-            raise
-    
-    def _elevenlabs(self, text, voice=None, output_dir=None):
+            return self._engines[engine_id]
+        except KeyError:
+            raise ValueError(f"Unknown engine: {engine_id}. "
+                             f"Choose one of: {', '.join(self._engines)}") from None
+
+    def get_voices(self, engine):
+        """Voices of an engine (ValueError for an unknown engine)"""
+        return self._engine(engine).voices()
+
+    def validate_voice(self, engine, voice):
+        """ValueError unless `voice` is empty, "default" or one of the engine's voices"""
+        backend = self._engine(engine)
+        if not voice or voice == "default":
+            return
+        if voice not in {v["id"] for v in backend.voices()}:
+            raise ValueError(f"Voice {voice!r} is not available for {backend.label}")
+
+    def synthesize(self, text, engine, voice, output_dir, on_progress=None):
+        """Synthesize text into one audio file inside output_dir; returns its path.
+
+        on_progress(**info) is called with chunks_done, chunks_total, chars_done and
+        notice (set while waiting to retry a failed chunk, else None).
         """
-        ElevenLabs TTS (high quality, requires API key)
-        TODO: Requires ELEVENLABS_API_KEY environment variable
-        """
-        raise NotImplementedError("ElevenLabs support coming soon. Requires API key setup.")
-    
-    def _coqui_tts(self, text, voice=None, output_dir=None):
-        """
-        Coqui TTS (open-source, offline)
-        TODO: Requires model download and GPU (optional but recommended)
-        """
-        raise NotImplementedError("Coqui TTS support coming soon. Requires model setup.")
+        backend = self._engine(engine)
+        report = on_progress or (lambda **info: None)
+
+        chunks = split_text(text, self.settings.tts_chunk_chars)
+        if not chunks:
+            raise ValueError("No text to synthesize")
+        total = len(chunks)
+        logger.info("Synthesizing %d characters in %d part(s) with %s", len(text), total, backend.id)
+
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        final_path = output_dir / f"speech_{uuid.uuid4()}.{backend.extension}"
+
+        report(chunks_done=0, chunks_total=total, chars_done=0, notice=None)
+        chars_done = 0
+        # The parts live in a temporary folder that is removed even if a chunk fails
+        with tempfile.TemporaryDirectory(dir=output_dir, prefix=".parts-") as parts_dir:
+            parts = []
+            for index, chunk in enumerate(chunks, 1):
+                part = Path(parts_dir) / f"part_{index:05d}.{backend.extension}"
+                self._synthesize_chunk(backend, chunk, voice, part, index, total, chars_done, report)
+                parts.append(part)
+                chars_done += len(chunk)
+                report(chunks_done=index, chunks_total=total, chars_done=chars_done, notice=None)
+
+            if total == 1:
+                shutil.move(str(parts[0]), final_path)
+            else:
+                concatenate_audio(parts, final_path)
+
+        logger.info("Generated speech: %s", final_path)
+        return str(final_path)
+
+    def _synthesize_chunk(self, backend, chunk, voice, part, index, total, chars_done, report):
+        settings = self.settings
+
+        def on_retry(attempt, delay, error):
+            report(chunks_done=index - 1, chunks_total=total, chars_done=chars_done,
+                   notice=f"{_describe_failure(backend.label, error)} - retrying in "
+                          f"{delay:.0f} s (retry {attempt} of {settings.tts_max_retries})")
+
+        try:
+            call_with_backoff(
+                lambda: backend.synthesize_chunk(chunk, voice, part),
+                retry_on=backend.retry_on,
+                max_retries=settings.tts_max_retries,
+                base_seconds=settings.tts_backoff_base_seconds,
+                max_seconds=settings.tts_backoff_max_seconds,
+                on_retry=on_retry,
+            )
+        except backend.retry_on as e:
+            raise TTSError(f"{_describe_failure(backend.label, e)}: gave up on part {index} of "
+                           f"{total} after {settings.tts_max_retries} retries ({e})") from e

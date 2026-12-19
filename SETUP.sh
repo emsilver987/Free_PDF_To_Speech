@@ -19,14 +19,19 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
-# Check Python
+# Check Python: 3.10 - 3.12 (pydub needs the `audioop` module, removed in Python 3.13)
 if ! command -v python3 &> /dev/null; then
     echo -e "${RED}❌ Python 3 not found${NC}"
-    echo "   Please install Python 3.8 or higher"
+    echo "   Please install Python 3.10, 3.11 or 3.12"
     exit 1
 fi
 
 PYTHON_VERSION=$(python3 --version 2>&1 | awk '{print $2}')
+if ! python3 -c 'import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)'; then
+    echo -e "${RED}❌ Python $PYTHON_VERSION is not supported${NC}"
+    echo "   Document to Speech needs Python 3.10, 3.11 or 3.12 (3.13+ removed a module pydub needs)."
+    exit 1
+fi
 echo -e "${GREEN}✅ Python${NC} $PYTHON_VERSION"
 
 # --- System tools ----------------------------------------------------------------
@@ -176,9 +181,9 @@ fi
 echo -e "${BLUE}🔄 Activating virtual environment...${NC}"
 source venv/bin/activate
 
-# Install/upgrade dependencies (dev file includes runtime deps + test tools)
+# Install/upgrade dependencies from pyproject.toml (runtime deps + the "dev" test tools)
 echo -e "${BLUE}📚 Installing Python dependencies...${NC}"
-pip install -q -r requirements-dev.txt
+pip install -q -e ".[dev]"
 
 # Frontend test tools (Jest) - needs Node.js
 if command -v npm >/dev/null 2>&1; then
@@ -194,8 +199,16 @@ if [ -d .git ]; then
     echo -e "${GREEN}✅ Pre-commit hook${NC} enabled (tests + coverage run on every commit)"
 fi
 
-# Job storage (each job keeps its document + audio in jobs/<id>/)
-mkdir -p jobs
+# --- Settings (.env) ---------------------------------------------------------------
+# .env.example (tracked) holds the default settings. Your own .env is created from it
+# once and then left alone, so your edits survive re-running this script. Settings
+# missing from an older .env simply fall back to the defaults in .env.example.
+if [ -f .env ]; then
+    echo -e "${GREEN}✅ Settings${NC} .env already exists (defaults come from .env.example)"
+else
+    cp .env.example .env
+    echo -e "${GREEN}✅ Settings${NC} created .env from .env.example (edit it to override a default)"
+fi
 
 echo ""
 echo -e "${GREEN}✅ Setup complete!${NC}"

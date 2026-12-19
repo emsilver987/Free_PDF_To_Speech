@@ -1,16 +1,76 @@
 """Shared fixtures: sample documents of every supported type, built on the fly"""
 
 import io
-import os
-import tempfile
 import wave
 import zipfile
 
 import pytest
 
-# app.py resumes unfinished jobs from its jobs folder on import. Point it at a
-# throwaway folder so the tests never process (or modify) the user's real jobs/.
-os.environ["JOBS_DIR"] = tempfile.mkdtemp(prefix="dts-test-jobs-")
+import time
+
+from backend import config
+from backend.app import create_app
+from backend.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def no_real_speech_services(monkeypatch):
+    """Safety net: a test that forgets to stub speech synthesis fails instead of calling Google"""
+    from backend.converters import tts_engine
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("test tried to use the real Google TTS service")
+
+    monkeypatch.setattr(tts_engine, "gTTS", refuse)
+
+
+@pytest.fixture
+def make_app():
+    """create_app() for tests. At teardown it waits for the app's job queue to go idle, so a
+    worker thread can never outlive the test (and its monkeypatches) and touch real services."""
+    apps = []
+
+    def _make(settings):
+        app = create_app(settings)
+        apps.append(app)
+        return app
+
+    yield _make
+
+    for app in apps:
+        jobs = app.extensions["job_queue"]
+        deadline = time.time() + 10
+        while time.time() < deadline and jobs.queue.unfinished_tasks:
+            time.sleep(0.02)
+
+
+@pytest.fixture(autouse=True)
+def ignore_the_users_env_file(monkeypatch, tmp_path_factory):
+    """Tests run on the defaults in .env.example, never on the developer's own .env"""
+    monkeypatch.setattr(config, "ENV_FILE", tmp_path_factory.mktemp("no-env") / ".env")
+
+
+@pytest.fixture
+def make_settings(tmp_path):
+    """Settings for tests: the .env.example defaults, jobs in tmp_path, console-only logging
+    and no waiting between retries, then any overrides.
+
+    Built from a dict, so the real environment variables never leak in.
+    """
+
+    def _make(**overrides):
+        return Settings.from_env({
+            "JOBS_DIR": str(tmp_path / "jobs"), "LOG_FILE": "",
+            "TTS_BACKOFF_BASE_SECONDS": "0", "TTS_BACKOFF_MAX_SECONDS": "0",
+            **overrides,
+        })
+
+    return _make
+
+
+@pytest.fixture
+def settings(make_settings):
+    return make_settings()
 
 
 @pytest.fixture

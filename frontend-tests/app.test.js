@@ -28,6 +28,17 @@ const SYSTEM_VOICES = [
     { id: "roa/fr-be", name: "French (Belgium)", lang: "fr-be", default: false },
 ];
 
+const OPTIONS = {
+    engines: [
+        { id: "gtts", label: "Google TTS (Online, High Quality)" },
+        { id: "system", label: "System TTS (Offline, Fast)" },
+    ],
+    default_engine: "gtts",
+    speed: { min: 0.5, max: 2.0, step: 0.1, default: 1.0 },
+    max_upload_mb: 100,
+    supported_formats: ["pdf", "epub", "txt", "md", "html", "docx", "png", "jpeg", "jpg"],
+};
+
 function jsonResponse(body, status = 200) {
     return Promise.resolve({ ok: status >= 200 && status < 300, status, json: () => Promise.resolve(body) });
 }
@@ -62,6 +73,7 @@ beforeEach(() => {
 
     routes = {
         [`${API}/health`]: () => jsonResponse({ status: "healthy", warnings: null }),
+        [`${API}/options`]: () => jsonResponse(OPTIONS),
         [`${API}/voices?engine=gtts`]: () => jsonResponse({ voices: GTTS_VOICES }),
         [`${API}/voices?engine=system`]: () => jsonResponse({ voices: SYSTEM_VOICES }),
         [`${API}/jobs`]: () => jsonResponse({ jobs: [] }),
@@ -71,7 +83,6 @@ beforeEach(() => {
         return handler ? handler() : Promise.reject(new Error(`No mock for ${url}`));
     });
     window.open = jest.fn();
-    jest.spyOn(console, "log").mockImplementation(() => {});
     jest.spyOn(console, "error").mockImplementation(() => {});
 
     jest.isolateModules(() => {
@@ -97,18 +108,11 @@ describe("page setup", () => {
         expect($("#jobsList").textContent).toContain("No jobs yet");
     });
 
-    test("frontend format list matches the backend's supported formats", () => {
-        const backendSrc = fs.readFileSync(
-            path.join(__dirname, "../backend/converters/document_processor.py"), "utf8");
-        const backendExts = [...backendSrc.matchAll(/_EXTENSIONS = \{([^}]*)\}/g)]
-            .flatMap((m) => [...m[1].matchAll(/"(\w+)"/g)].map((x) => x[1]));
-        expect([...app.SUPPORTED_EXTENSIONS].sort()).toEqual([...new Set(backendExts)].sort());
-    });
-
-    test("DOMContentLoaded checks API health, loads voices and polls health every 10s", async () => {
+    test("DOMContentLoaded checks API health, loads options and voices, polls health every 10s", async () => {
         document.dispatchEvent(new Event("DOMContentLoaded"));
         await flush();
         expect(fetch).toHaveBeenCalledWith(`${API}/health`, expect.any(Object));
+        expect(fetch).toHaveBeenCalledWith(`${API}/options`);
         expect(fetch).toHaveBeenCalledWith(`${API}/voices?engine=gtts`);
 
         fetch.mockClear();
@@ -294,22 +298,52 @@ describe("settings", () => {
     });
 });
 
-describe("async info card", () => {
-    test("the i button reveals and hides a plain-language explanation", () => {
-        const btn = $("#asyncInfoBtn");
-        const card = $("#asyncInfo");
-        expect(card.hidden).toBe(true);
-        expect(btn.getAttribute("aria-expanded")).toBe("false");
+describe("options from the backend", () => {
+    test("there is no async checkbox or info card any more", () => {
+        expect($("#async")).toBeNull();
+        expect($("#asyncInfo")).toBeNull();
+    });
 
-        btn.click();
-        expect(card.hidden).toBe(false);
-        expect(btn.getAttribute("aria-expanded")).toBe("true");
-        expect(card.textContent).toMatch(/Asynchronous \(recommended\)/);
-        expect(card.textContent).toMatch(/Synchronous:/);
-        expect(card.textContent).toMatch(/Jobs/);
+    test("engines, speed slider, file picker and hint come from /options", async () => {
+        routes[`${API}/options`] = () => jsonResponse({
+            ...OPTIONS,
+            engines: [{ id: "gtts", label: "Only Google" }],
+            speed: { min: 0.8, max: 1.6, step: 0.2, default: 1.2 },
+            max_upload_mb: 25,
+            supported_formats: ["pdf", "txt"],
+        });
+        await app.loadOptions();
+        expect($$("#engine option").map((o) => o.textContent)).toEqual(["Only Google"]);
+        expect([$("#speed").min, $("#speed").max, $("#speed").step, $("#speed").value]).toEqual(["0.8", "1.6", "0.2", "1.2"]);
+        expect($("#speedValue").textContent).toBe("1.2x");
+        expect($("#limitsHint").textContent).toContain("up to 25 MB");
 
-        btn.click();
-        expect(card.hidden).toBe(true);
+        app.handleFiles([file("a.pdf"), file("b.epub")]);   // epub no longer supported
+        expect($$(".file-item-name").map((el) => el.textContent)).toEqual(["a.pdf"]);
+    });
+
+    test("keeps the chosen engine when options reload, else uses the default", async () => {
+        await app.loadOptions();
+        $("#engine").value = "system";
+        await app.loadOptions();
+        expect($("#engine").value).toBe("system");
+
+        routes[`${API}/options`] = () => jsonResponse({ ...OPTIONS, engines: [OPTIONS.engines[0]] });
+        await app.loadOptions();
+        expect($("#engine").value).toBe("gtts");
+    });
+
+    test("falls back to built-in defaults when /options is unreachable", async () => {
+        routes[`${API}/options`] = () => Promise.reject(new Error("offline"));
+        await app.loadOptions();
+        expect(app.getState().options).toBe(app.FALLBACK_OPTIONS);
+        expect($$("#engine option").map((o) => o.value)).toEqual(["gtts", "system"]);
+    });
+
+    test("falls back when /options answers with an error status", async () => {
+        routes[`${API}/options`] = () => jsonResponse({}, 500);
+        await app.loadOptions();
+        expect(app.getState().options).toBe(app.FALLBACK_OPTIONS);
     });
 });
 
@@ -336,70 +370,127 @@ describe("API status banner", () => {
 });
 
 describe("converting", () => {
-    test("single file posts to /convert with the chosen settings", async () => {
-        routes[`${API}/convert`] = () => jsonResponse({ job_id: "j1", status: "queued" }, 202);
+    const queuedJob = (name, id = "j1") => ({ filename: name, job_id: id, duplicate: false, status: "queued", message: "Queued" });
+
+    async function ready() {
+        await app.loadOptions();
         await app.loadVoices();
+    }
+
+    test("posts every file to /convert under `files` with the chosen settings", async () => {
+        routes[`${API}/convert`] = () => jsonResponse({ jobs: [queuedJob("a.txt")], queued: 1 }, 202);
+        await ready();
         pickVoice("fr");
         $("#speed").value = "1.3";
-        app.handleFiles([file("a.txt")]);
+        app.handleFiles([file("a.txt"), file("b.md")]);
 
         await app.convertFiles();
         await flush();
 
-        const [url, opts] = fetch.mock.calls.find(([u]) => u === `${API}/convert`);
-        expect(url).toBe(`${API}/convert`);
+        const [, opts] = fetch.mock.calls.find(([u]) => u === `${API}/convert`);
+        expect(opts.method).toBe("POST");
         expect(opts.body.get("engine")).toBe("gtts");
         expect(opts.body.get("voice")).toBe("fr");
         expect(opts.body.get("speed")).toBe("1.3");
-        expect(opts.body.get("async")).toBe("true");
-        // /api/convert reads request.files["file"] (not "files")
-        expect(opts.body.getAll("file").map((f) => f.name)).toEqual(["a.txt"]);
-        expect(opts.body.has("files")).toBe(false);
+        expect(opts.body.has("async")).toBe(false);
+        expect(opts.body.has("file")).toBe(false);
+        expect(opts.body.getAll("files").map((f) => f.name)).toEqual(["a.txt", "b.md"]);
+        expect(fetch.mock.calls.some(([u]) => u === `${API}/batch`)).toBe(false);
 
-        expect($("#alert").textContent).toBe("1 file(s) queued for conversion");
+        expect($("#alert").className).toContain("alert-success");
+        expect($("#alert").textContent).toBe("1 file(s) queued for conversion.");
         expect($$(".file-item")).toHaveLength(0);
         expect($("#jobs-tab").classList.contains("active")).toBe(true);
         expect(fetch).toHaveBeenCalledWith(`${API}/jobs`);
     });
 
-    test("several files go to /batch", async () => {
-        routes[`${API}/batch`] = () => jsonResponse({ job_ids: ["a", "b"], job_count: 2 }, 202);
-        app.handleFiles([file("a.txt"), file("b.md")]);
-        await app.convertFiles();
-        const [, opts] = fetch.mock.calls.find(([u]) => u === `${API}/batch`);
-        expect(opts.body.getAll("files").map((f) => f.name)).toEqual(["a.txt", "b.md"]);
-        expect($("#alert").textContent).toBe("2 file(s) queued for conversion");
-    });
-
-    test("sync mode says the page is working, then shows the finished job", async () => {
-        let resolve;
-        routes[`${API}/convert`] = () => new Promise((r) => { resolve = r; });
-        $("#async").checked = false;
+    test("a duplicate that is queued or processing tells the user to wait (warning, not success)", async () => {
+        const message = "a.txt is already being converted - please wait for it to finish before submitting it again.";
+        routes[`${API}/convert`] = () => jsonResponse({
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "processing", message }], queued: 0 }, 200);
+        await ready();
         app.handleFiles([file("a.txt")]);
-
-        const pending = app.convertFiles();
-        await flush();
-        expect($("#convertBtn").textContent).toMatch(/Converting/);
-        expect($("#convertBtn").disabled).toBe(true);
-
-        resolve({ ok: true, status: 200, json: () => Promise.resolve({ job_id: "s1", status: "completed" }) });
-        await pending;
-        expect($("#convertBtn").textContent).toBe("Convert");
-        expect($("#alert").textContent).toMatch(/Conversion finished/);
+        await app.convertFiles();
+        expect($("#alert").className).toContain("alert-warning");
+        expect($("#alert").textContent).toBe(message);
         expect($("#jobs-tab").classList.contains("active")).toBe(true);
     });
 
+    test("a duplicate that is only waiting in the queue is also a wait warning", async () => {
+        const message = "a.txt is already being converted. Please wait.";
+        routes[`${API}/convert`] = () => jsonResponse({
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "queued", message }], queued: 0 }, 200);
+        await ready();
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").className).toContain("alert-warning");
+    });
+
+    test("a duplicate that already completed is an info message pointing at the Jobs tab", async () => {
+        const message = "a.txt was already converted with these settings - download it from the Jobs tab.";
+        routes[`${API}/convert`] = () => jsonResponse({
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "completed", message }], queued: 0 }, 200);
+        await ready();
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").className).toContain("alert-info");
+        expect($("#alert").textContent).toBe(message);
+    });
+
+    test("mixed results are summarised in one alert, warning wins", async () => {
+        routes[`${API}/convert`] = () => jsonResponse({
+            jobs: [
+                queuedJob("a.txt", "1"),
+                queuedJob("b.txt", "2"),
+                { filename: "c.txt", job_id: "3", duplicate: true, status: "processing", message: "c.txt: wait." },
+                { filename: "d.txt", job_id: "4", duplicate: true, status: "completed", message: "d.txt: done." },
+            ], queued: 2 }, 202);
+        await ready();
+        app.handleFiles([file("a.txt"), file("b.txt"), file("c.txt"), file("d.txt")]);
+        await app.convertFiles();
+        expect($("#alert").className).toContain("alert-warning");
+        expect($("#alert").textContent).toBe("2 file(s) queued for conversion. c.txt: wait. d.txt: done.");
+    });
+
+    test("falls back to the server's message when it lists no jobs", async () => {
+        routes[`${API}/convert`] = () => jsonResponse({ message: "Nothing new." }, 200);
+        await ready();
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").textContent).toBe("Nothing new.");
+        routes[`${API}/convert`] = () => jsonResponse({}, 200);
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").textContent).toBe("Nothing to convert.");
+    });
+
+    test("the button is disabled while the request is in flight", async () => {
+        let resolve;
+        routes[`${API}/convert`] = () => new Promise((r) => { resolve = r; });
+        await ready();
+        app.handleFiles([file("a.txt")]);
+        const pending = app.convertFiles();
+        await flush();
+        expect($("#convertBtn").disabled).toBe(true);
+        resolve({ ok: true, status: 202, json: () => Promise.resolve({ jobs: [queuedJob("a.txt")] }) });
+        await pending;
+        expect($("#convertBtn").textContent).toBe("Convert");
+    });
+
     test("server error shows the message and lets the user retry", async () => {
-        routes[`${API}/convert`] = () => jsonResponse({ error: "No readable text found in document" }, 500);
+        routes[`${API}/convert`] = () => jsonResponse({ error: "Speed must be a number between 0.5 and 2.0" }, 400);
+        await ready();
         app.handleFiles([file("blank.txt")]);
         await app.convertFiles();
-        expect($("#alert").textContent).toBe("No readable text found in document");
+        expect($("#alert").textContent).toBe("Speed must be a number between 0.5 and 2.0");
+        expect($("#alert").className).toContain("alert-error");
         expect($$(".file-item")).toHaveLength(1);
         expect($("#convertBtn").disabled).toBe(false);
     });
 
     test("server error without a message gets a generic one", async () => {
         routes[`${API}/convert`] = () => jsonResponse({}, 400);
+        await ready();
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
         expect($("#alert").textContent).toBe("Conversion failed");
@@ -407,6 +498,7 @@ describe("converting", () => {
 
     test("connection failure explains how to start the API", async () => {
         routes[`${API}/convert`] = () => Promise.reject(new Error("Failed to fetch"));
+        await ready();
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
         expect($("#alert").textContent).toContain("Connection error: Failed to fetch");
@@ -418,6 +510,7 @@ describe("converting", () => {
         routes[`${API}/convert`] = () => Promise.resolve({
             ok: false, status: 413, json: () => Promise.reject(new SyntaxError("Unexpected token <")),
         });
+        await ready();
         app.handleFiles([file("huge.pdf")]);
         await app.convertFiles();
         expect($("#alert").textContent).toBe("File is too large to upload.");
@@ -428,26 +521,117 @@ describe("converting", () => {
         routes[`${API}/convert`] = () => Promise.resolve({
             ok: false, status: 502, json: () => Promise.reject(new SyntaxError("bad")),
         });
+        await ready();
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
         expect($("#alert").textContent).toBe("Server error (HTTP 502)");
     });
-
-    test("does nothing with no files selected", async () => {
-        await app.convertFiles();
-        expect(fetch).not.toHaveBeenCalled();
-    });
 });
 
-describe("frontend/backend contract", () => {
-    test("upload field names match what the Flask endpoints read", () => {
-        const backend = fs.readFileSync(path.join(__dirname, "../backend/app.py"), "utf8");
-        const fieldFor = (route) => {
-            const block = backend.split(`@app.route("/api/${route}"`)[1].split("@app.route")[0];
-            return block.match(/if "(\w+)" not in request\.files/)[1];
-        };
-        expect(fieldFor("convert")).toBe("file");
-        expect(fieldFor("batch")).toBe("files");
+describe("validation before submitting", () => {
+    const posted = () => fetch.mock.calls.some(([u]) => u === `${API}/convert`);
+
+    beforeEach(async () => {
+        await app.loadOptions();
+        await app.loadVoices();
+    });
+
+    async function expectBlocked(message) {
+        await app.convertFiles();
+        expect($("#alert").textContent).toMatch(message);
+        expect($("#alert").className).toContain("alert-error");
+        expect(posted()).toBe(false);
+    }
+
+    test("valid form passes", () => {
+        app.handleFiles([file("a.txt")]);
+        expect(app.validateSubmission()).toBeNull();
+    });
+
+    test("no files", async () => {
+        await expectBlocked(/at least one file/);
+    });
+
+    test("empty (0-byte) files are blocked by name", async () => {
+        app.handleFiles([file("ok.txt"), file("empty.txt", "", 0)]);
+        await expectBlocked(/Empty file\(s\) can't be converted: empty\.txt/);
+    });
+
+    test("total size over the limit is blocked", async () => {
+        routes[`${API}/options`] = () => jsonResponse({ ...OPTIONS, max_upload_mb: 1 });
+        await app.loadOptions();
+        app.handleFiles([file("a.txt", "", 700 * 1024), file("b.txt", "", 700 * 1024)]);
+        await expectBlocked(/total 1\.4 MB, over the 1 MB upload limit/);
+    });
+
+    test("total size exactly at the limit is allowed", async () => {
+        routes[`${API}/options`] = () => jsonResponse({ ...OPTIONS, max_upload_mb: 1 });
+        await app.loadOptions();
+        app.handleFiles([file("a.txt", "", 1024 * 1024)]);
+        expect(app.validateSubmission()).toBeNull();
+    });
+
+    test("a file type the backend doesn't support is blocked even if it got into the selection", () => {
+        app.handleFiles([file("a.txt")]);
+        app.getState().selectedFiles.push(file("sneaky.exe"));
+        expect(app.validateSubmission()).toMatch(/Unsupported file type: sneaky\.exe/);
+    });
+
+    test("duplicate files in the selection are ignored with a note", () => {
+        const a = file("a.txt");
+        app.handleFiles([a]);
+        app.handleFiles([a, file("b.txt")]);
+        expect($$(".file-item-name").map((el) => el.textContent)).toEqual(["a.txt", "b.txt"]);
+        expect($("#alert").textContent).toBe("Ignored duplicate file(s): a.txt");
+        expect($("#alert").className).toContain("alert-info");
+    });
+
+    test("duplicates within one drop are also ignored; only duplicates adds nothing", () => {
+        const a = file("a.txt");
+        app.handleFiles([a, a]);
+        expect($$(".file-item")).toHaveLength(1);
+        app.handleFiles([a]);
+        expect($$(".file-item")).toHaveLength(1);
+    });
+
+    test("same name but different content is not a duplicate", () => {
+        app.handleFiles([file("a.txt", "", 100), file("a.txt", "", 200)]);
+        expect($$(".file-item")).toHaveLength(2);
+    });
+
+    test("unsupported and duplicate notes are combined", () => {
+        const a = file("a.txt");
+        app.handleFiles([a]);
+        app.handleFiles([a, file("x.exe")]);
+        expect($("#alert").textContent).toBe("Skipped unsupported file(s): x.exe. Ignored duplicate file(s): a.txt");
+    });
+
+    test("engine must be one of the backend's engines", async () => {
+        app.handleFiles([file("a.txt")]);
+        $("#engine").innerHTML = '<option value="bogus">bogus</option>';
+        await expectBlocked(/Choose a TTS engine/);
+    });
+
+    test("a voice must be selected and exist in the loaded list", async () => {
+        app.handleFiles([file("a.txt")]);
+        $("#voice").innerHTML = "";
+        await expectBlocked(/Choose a voice/);
+        $("#voice").innerHTML = '<option value="zz">zz</option>';
+        await expectBlocked(/Choose a voice/);
+    });
+
+    test.each([["0.4"], ["2.5"], ["abc"], [""]])("speed %p is rejected", async (value) => {
+        app.handleFiles([file("a.txt")]);
+        Object.defineProperty($("#speed"), "value", { value, configurable: true });
+        await expectBlocked(/Speed must be a number between 0\.5 and 2/);
+    });
+
+    test("speed at the limits is accepted", () => {
+        app.handleFiles([file("a.txt")]);
+        $("#speed").value = "0.5";
+        expect(app.validateSubmission()).toBeNull();
+        $("#speed").value = "2";
+        expect(app.validateSubmission()).toBeNull();
     });
 });
 
@@ -481,6 +665,20 @@ describe("jobs tab", () => {
         expect(card.querySelector(".progress-bar").style.width).toBe("25%");   // 30 of 120 s
         expect(card.querySelector(".job-eta").textContent).toBe("Converting text to speech - about 1 min 30 s left");
         expect(card.querySelector("[role=progressbar]").getAttribute("aria-valuenow")).toBe("25");
+    });
+
+    test("shows which part is being converted and any rate-limit notice", async () => {
+        const notice = "Google TTS rate limit reached - retrying in 8 s (attempt 2 of 6)";
+        await openJobsTab([{ ...JOBS[0], chunks_done: 2, chunks_total: 12, notice }]);
+        expect($("#job-busy .job-eta").textContent)
+            .toBe("Waiting out a rate limit (part 3 of 12) - about 1 min 30 s left");
+        expect($("#job-busy .job-notice").textContent).toBe(notice);
+    });
+
+    test("part counter never exceeds the total and no notice box without a notice", async () => {
+        await openJobsTab([{ ...JOBS[0], chunks_done: 12, chunks_total: 12, notice: null }]);
+        expect($("#job-busy .job-eta").textContent).toContain("(part 12 of 12)");
+        expect($("#job-busy .job-notice")).toBeNull();
     });
 
     test("finished, failed and queued jobs", async () => {

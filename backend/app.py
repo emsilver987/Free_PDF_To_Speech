@@ -1,56 +1,93 @@
-"""
-Document-to-Speech REST API
-Handles document conversion with configurable TTS engines and audio processing
-"""
+"""Document-to-Speech REST API (Flask app factory)"""
 
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
-from werkzeug.utils import secure_filename
-import os
-import uuid
-from pathlib import Path
-from datetime import datetime
 import logging
-import sys
+import math
+import shutil
+from datetime import datetime
+from pathlib import Path
 
-# Add backend directory to path for imports
-sys.path.insert(0, str(Path(__file__).parent))
+from flask import Blueprint, Flask, current_app, jsonify, request, send_file
+from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
+from werkzeug.utils import secure_filename
 
-from converters.document_processor import DocumentProcessor, SUPPORTED_EXTENSIONS
-from converters.tts_engine import TTSEngine
-from tasks.job_queue import JobQueue
+from .config import Settings
+from .converters.document_processor import SUPPORTED_EXTENSIONS, DocumentProcessor
+from .converters.tts_engine import TTSEngine
+from .logging_config import configure_logging
+from .tasks.job_queue import JobQueue
 
-# Setup
-app = Flask(__name__)
-CORS(app)
 logger = logging.getLogger(__name__)
 
-# Config
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# Each job (original document + audio + status) lives in jobs/<job_id>/ - see tasks/job_queue.py
-JOBS_FOLDER = Path(os.environ.get("JOBS_DIR", PROJECT_ROOT / "jobs"))
-MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
-
-app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_SIZE
-
-# Initialize job queue (re-queues anything left unfinished last session)
-job_queue = JobQueue(JOBS_FOLDER)
+api = Blueprint("api", __name__, url_prefix="/api")
 
 UNSUPPORTED_TYPE_MESSAGE = (
     "Unsupported file type. Supported: " + ", ".join(sorted(SUPPORTED_EXTENSIONS))
 )
 
 
-FRONTEND_PORT = int(os.environ.get("FRONTEND_PORT", 8080))
+class ValidationError(ValueError):
+    """A request parameter is missing or out of range (reported to the client as HTTP 400)"""
 
 
-@app.errorhandler(413)
+def create_app(settings=None):
+    """Build the Flask app. Nothing is started at import time: the job queue (and its
+    worker thread, which resumes unfinished jobs) is created here, once per app."""
+    settings = settings or Settings.from_env()
+    configure_logging(settings)
+
+    app = Flask(__name__)
+    CORS(app)  # the web UI is served from another port
+    app.config["MAX_CONTENT_LENGTH"] = settings.max_upload_bytes
+    app.extensions["settings"] = settings
+    app.extensions["tts"] = TTSEngine(settings)
+    app.extensions["job_queue"] = JobQueue(settings.jobs_dir, settings)
+
+    app.register_blueprint(api)
+    app.add_url_rule("/", "index", index)
+    app.register_error_handler(413, file_too_large)
+    app.register_error_handler(HTTPException, http_error)
+    app.register_error_handler(Exception, unexpected_error)
+
+    logger.info("Document-to-Speech API ready (jobs in %s)", settings.jobs_dir)
+    return app
+
+
+def _settings():
+    return current_app.extensions["settings"]
+
+
+def _tts():
+    return current_app.extensions["tts"]
+
+
+def _jobs():
+    return current_app.extensions["job_queue"]
+
+
+# --- error handling -------------------------------------------------------------------
+
 def file_too_large(error):
-    limit_mb = MAX_FILE_SIZE // (1024 * 1024)
-    return jsonify({"error": f"File is too large - the limit is {limit_mb} MB per upload."}), 413
+    return jsonify({"error": f"The upload is too large - the limit is {_settings().max_upload_mb} MB "
+                             "per request."}), 413
 
 
-@app.route("/", methods=["GET"])
+def http_error(error):
+    return jsonify({"error": error.description}), error.code
+
+
+def unexpected_error(error):
+    logger.exception("Unhandled error on %s %s", request.method, request.path)
+    return jsonify({"error": "Internal server error - see the server log for details."}), 500
+
+
+@api.errorhandler(ValidationError)
+def validation_error(error):
+    return jsonify({"error": str(error)}), 400
+
+
+# --- info endpoints -------------------------------------------------------------------
+
 def index():
     """The API root: report health and point people to the web UI.
 
@@ -61,12 +98,12 @@ def index():
     payload.update({
         "service": "Document-to-Speech backend API",
         "message": "This is the backend API, not the web UI. Open the UI at the address below.",
-        "web_ui": f"http://{host}:{FRONTEND_PORT}",
+        "web_ui": f"http://{host}:{_settings().frontend_port}",
         "endpoints": {
             "health": "GET /api/health",
+            "options": "GET /api/options",
             "voices": "GET /api/voices?engine=gtts|system",
             "convert": "POST /api/convert",
-            "batch": "POST /api/batch",
             "jobs": "GET /api/jobs",
             "job_status": "GET /api/jobs/<job_id>",
             "download": "GET /api/download/<job_id>",
@@ -75,182 +112,91 @@ def index():
     return jsonify(payload)
 
 
-@app.route("/api/health", methods=["GET"])
-def health():
-    """Health check endpoint"""
-    return jsonify(health_payload())
-
-
 def health_payload():
-    import shutil
-    
-    ffmpeg_available = shutil.which('ffmpeg') is not None and shutil.which('ffprobe') is not None
-    tesseract_available = shutil.which('tesseract') is not None
-    
+    ffmpeg_available = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+    tesseract_available = shutil.which("tesseract") is not None
+
     warnings = []
     if not ffmpeg_available:
         warnings.append("ffmpeg not installed - speed and volume adjustment disabled")
     if not tesseract_available:
         warnings.append("tesseract not installed - image files and OCR for scanned PDFs disabled")
-    
+
     return {
         "status": "healthy",
         "timestamp": datetime.now().isoformat(),
-        "features": {
-            "ffmpeg": ffmpeg_available,
-            "tesseract": tesseract_available
+        "features": {"ffmpeg": ffmpeg_available, "tesseract": tesseract_available},
+        "warnings": warnings or None,
+        "supported_formats": sorted(SUPPORTED_EXTENSIONS),
+    }
+
+
+@api.route("/health", methods=["GET"])
+def health():
+    return jsonify(health_payload())
+
+
+@api.route("/options", methods=["GET"])
+def options():
+    """Everything the web UI needs to build its form and validate input before uploading"""
+    settings = _settings()
+    return jsonify({
+        "engines": _tts().engines(),
+        "default_engine": settings.default_engine,
+        "speed": {
+            "min": settings.speed_min,
+            "max": settings.speed_max,
+            "step": 0.1,
+            "default": settings.default_speed,
         },
-        "warnings": warnings if warnings else None,
-        "supported_formats": sorted(SUPPORTED_EXTENSIONS)
-    }
+        "max_upload_mb": settings.max_upload_mb,
+        "supported_formats": sorted(SUPPORTED_EXTENSIONS),
+    })
 
 
-@app.route("/api/voices", methods=["GET"])
+@api.route("/voices", methods=["GET"])
 def list_voices():
-    """Get available voices for all TTS engines"""
-    engine_type = request.args.get("engine", "gtts")  # gtts, elevenlabs, coqui, system
-    
+    """Voices available for a TTS engine"""
+    engine = request.args.get("engine", _settings().default_engine)
     try:
-        tts = TTSEngine()
-        voices = tts.get_voices(engine_type)
-        return jsonify({
-            "engine": engine_type,
-            "voices": voices
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
+        voices = _tts().get_voices(engine)
+    except ValueError as e:
+        raise ValidationError(str(e)) from None
+    return jsonify({"engine": engine, "voices": voices})
 
 
-@app.route("/api/convert", methods=["POST"])
-def convert_document_endpoint():
-    """
-    Main conversion endpoint
-    
-    Form data:
-    - file: Document file (required) - PDF, EPUB, MOBI, DOCX, ODT, RTF, TXT, MD, HTML, or image
-    - engine: TTS engine (gtts, elevenlabs, coqui, system) - default: gtts
-    - voice: Voice ID - optional
-    - speed: Speech speed 0.5-2.0 - default: 1.0
-    - async: Run asynchronously - default: false
-    """
-    
-    # Validate file
-    if "file" not in request.files:
-        return jsonify({"error": "No file provided"}), 400
-    
-    file = request.files["file"]
-    if file.filename == "" or not allowed_file(file.filename):
-        return jsonify({"error": UNSUPPORTED_TYPE_MESSAGE}), 400
-    
-    # Parse parameters
-    engine = request.form.get("engine", "gtts")
-    voice = request.form.get("voice")
-    speed = float(request.form.get("speed", 1.0))
-    async_mode = request.form.get("async", "false").lower() == "true"
-    
-    # Validate parameters
-    if not (0.5 <= speed <= 2.0):
-        return jsonify({"error": "Speed must be between 0.5 and 2.0"}), 400
-    
-    job_data = create_job(file, engine, voice, speed)
-    job_id = job_data["job_id"]
-    
-    if async_mode:
-        # Queue for async processing
-        job_queue.enqueue(job_data)
-        return jsonify({
-            "job_id": job_id,
-            "status": "queued",
-            "message": "Conversion queued. Check status with /api/jobs/{job_id}"
-        }), 202
-    
-    # Synchronous processing - recorded in the job store like any other job,
-    # so it shows in the Jobs tab and the download_url works
+# --- converting -----------------------------------------------------------------------
+
+def parse_engine(form):
+    engine = form.get("engine", "").strip() or _settings().default_engine
+    if engine not in {e["id"] for e in _tts().engines()}:
+        raise ValidationError(f"Unknown engine {engine!r}. Choose one of: "
+                              + ", ".join(e["id"] for e in _tts().engines()))
+    return engine
+
+
+def parse_voice(form, engine):
+    voice = form.get("voice", "").strip() or None
     try:
-        job_queue.run_job(job_id)
-    except Exception as e:
-        logger.error(f"Conversion failed for job {job_id}: {str(e)}")
-        return jsonify({"error": str(e), "job_id": job_id}), 500
-    return jsonify({
-        "job_id": job_id,
-        "status": "completed",
-        "download_url": f"/api/download/{job_id}"
-    }), 200
+        _tts().validate_voice(engine, voice)
+    except ValueError as e:
+        raise ValidationError(str(e)) from None
+    return voice
 
 
-@app.route("/api/batch", methods=["POST"])
-def batch_convert():
-    """
-    Batch conversion endpoint
-    
-    JSON body:
-    {
-        "files": [list of file upload objects],
-        "engine": "gtts",
-        "voice": "optional",
-        "speed": 1.0
-    }
-    """
-    
-    if "files" not in request.files:
-        return jsonify({"error": "No files provided"}), 400
-    
-    files = request.files.getlist("files")
-    if not files:
-        return jsonify({"error": "No files provided"}), 400
-    
-    engine = request.form.get("engine", "gtts")
-    voice = request.form.get("voice")
-    speed = float(request.form.get("speed", 1.0))
-    
-    job_ids = []
-    
-    for file in files:
-        if file and allowed_file(file.filename):
-            job_data = create_job(file, engine, voice, speed)
-            job_queue.enqueue(job_data)
-            job_ids.append(job_data["job_id"])
-    
-    return jsonify({
-        "job_count": len(job_ids),
-        "job_ids": job_ids,
-        "message": "All files queued for batch processing"
-    }), 202
-
-
-@app.route("/api/jobs", methods=["GET"])
-def list_jobs():
-    """All jobs on disk, newest first - including ones from previous sessions"""
-    return jsonify({"jobs": job_queue.list_jobs()})
-
-
-@app.route("/api/jobs/<job_id>", methods=["GET"])
-def get_job_status(job_id):
-    """Get status of a conversion job"""
+def parse_speed(form):
+    settings = _settings()
+    raw = form.get("speed", "").strip()
+    if not raw:
+        return settings.default_speed
+    message = f"Speed must be a number between {settings.speed_min} and {settings.speed_max}"
     try:
-        return jsonify(job_queue.get_job_status(job_id)), 200
-    except KeyError:
-        return jsonify({"error": "Job not found"}), 404
-
-
-@app.route("/api/download/<job_id>", methods=["GET"])
-def download_file(job_id):
-    """Download converted audio file"""
-    try:
-        job_data = job_queue.get_job(job_id)
-        
-        if job_data["status"] != "completed":
-            return jsonify({"error": "Conversion not completed"}), 400
-        
-        output_path = job_queue.output_path(job_id)
-        if output_path is None or not output_path.exists():
-            return jsonify({"error": "File not found"}), 404
-        
-        return send_file(output_path, as_attachment=True, download_name=output_path.name)
-    except KeyError:
-        return jsonify({"error": "Job not found"}), 404
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        speed = float(raw)
+    except ValueError:
+        raise ValidationError(f"{message}, got {raw!r}") from None
+    if not math.isfinite(speed) or not settings.speed_min <= speed <= settings.speed_max:
+        raise ValidationError(f"{message}, got {raw}")
+    return speed
 
 
 def stored_filename(filename):
@@ -264,36 +210,79 @@ def stored_filename(filename):
     return f"{stem}.{ext}"
 
 
-def create_job(file, engine, voice, speed):
-    """Save an upload into its own job folder and record the job (not yet queued)"""
-    job_id = str(uuid.uuid4())
-    source_file = stored_filename(file.filename)
-    job_dir = job_queue.job_dir(job_id)
-    job_dir.mkdir(parents=True)
-    file.save(job_dir / source_file)
-    
-    job_data = {
-        "job_id": job_id,
-        "filename": file.filename,   # original name, for display
-        "source_file": source_file,  # inside the job folder
-        "engine": engine,
-        "voice": voice,
-        "speed": speed,
-        "status": "queued",
-        "created_at": datetime.now().isoformat(),
-        "started_at": None,
-        "completed_at": None,
-        "output_file": None,
-        "error": None
-    }
-    job_queue.save_job(job_data)
-    return job_data
+def _size_of(upload):
+    upload.stream.seek(0, 2)
+    size = upload.stream.tell()
+    upload.stream.seek(0)
+    return size
 
 
-def allowed_file(filename):
-    """Check if file is allowed"""
-    return DocumentProcessor.is_supported(filename)
+@api.route("/convert", methods=["POST"])
+def convert():
+    """Queue one or more documents for conversion to audio.
+
+    Form data:
+    - files:  one or more documents (field repeated) - required
+    - engine: TTS engine id, see /api/options (default: DEFAULT_ENGINE)
+    - voice:  voice id for that engine, see /api/voices (default: the engine's default)
+    - speed:  playback speed within the limits from /api/options
+
+    Nothing is queued unless every file and parameter is valid. Files that are already
+    queued, running or converted with the same settings are not processed again; each
+    file's `duplicate` flag and `status` say which case it was.
+    """
+    uploads = [f for f in request.files.getlist("files") if f.filename]
+    if not uploads:
+        raise ValidationError("No files provided")
+
+    for upload in uploads:
+        if not DocumentProcessor.is_supported(upload.filename):
+            raise ValidationError(f"{upload.filename}: {UNSUPPORTED_TYPE_MESSAGE}")
+        if _size_of(upload) == 0:
+            raise ValidationError(f"{upload.filename} is empty")
+
+    engine = parse_engine(request.form)
+    voice = parse_voice(request.form, engine)
+    speed = parse_speed(request.form)
+
+    results = [
+        _jobs().submit(upload.stream, upload.filename, stored_filename(upload.filename),
+                       engine, voice, speed)
+        for upload in uploads
+    ]
+    queued = sum(not r["duplicate"] for r in results)
+    skipped = len(results) - queued
+    message = f"{queued} file(s) queued for conversion."
+    if skipped:
+        message += f" {skipped} file(s) skipped because they are already queued or converted."
+    return jsonify({"jobs": results, "queued": queued, "message": message}), (202 if queued else 200)
 
 
-if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=5000)
+@api.route("/jobs", methods=["GET"])
+def list_jobs():
+    """All jobs on disk, newest first - including ones from previous sessions"""
+    return jsonify({"jobs": _jobs().list_jobs()})
+
+
+@api.route("/jobs/<job_id>", methods=["GET"])
+def get_job_status(job_id):
+    try:
+        return jsonify(_jobs().get_job_status(job_id))
+    except KeyError:
+        return jsonify({"error": "Job not found"}), 404
+
+
+@api.route("/download/<job_id>", methods=["GET"])
+def download_file(job_id):
+    """Download the converted audio of a completed job"""
+    try:
+        job = _jobs().get_job(job_id)
+        if job["status"] != "completed":
+            return jsonify({"error": "Conversion not completed"}), 400
+
+        output_path = _jobs().output_path(job_id)
+        if output_path is None or not output_path.exists():
+            return jsonify({"error": "File not found"}), 404
+        return send_file(output_path, as_attachment=True, download_name=output_path.name)
+    except KeyError:
+        return jsonify({"error": "Job not found"}), 404

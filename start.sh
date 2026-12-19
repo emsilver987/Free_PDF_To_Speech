@@ -9,8 +9,6 @@
 # automatically, and if another program is using a port, the next free one is used.
 # Press Ctrl+C to stop both servers.
 
-PREFERRED_BACKEND_PORT=5000
-PREFERRED_FRONTEND_PORT="${FRONTEND_PORT:-8080}"
 OPEN_BROWSER=true
 
 for arg in "$@"; do
@@ -25,6 +23,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 1
 
 PID_FILE=".run/start.pids"          # PIDs of the copy started last time
+
+# --- settings: preferred ports come from .env.example (defaults), then .env (yours) ------
+set -a
+# shellcheck disable=SC1091
+[ -f .env.example ] && . ./.env.example
+# shellcheck disable=SC1091
+[ -f .env ] && . ./.env
+set +a
+PREFERRED_BACKEND_PORT="${BACKEND_PORT:-5000}"
+PREFERRED_FRONTEND_PORT="${FRONTEND_PORT:-8080}"
 
 # --- find the virtual environment's Python ------------------------------------
 if [ -x venv/bin/python ]; then
@@ -68,7 +76,7 @@ stop_previous_copy() {
     if [ -n "$starter" ] && is_ours "$starter" "start.sh"; then
         kill "$starter" 2>/dev/null && stopped=true
     fi
-    for pid_cmd in "$backend:run.py" "$frontend:frontend_server.py"; do
+    for pid_cmd in "$backend:run.py" "$frontend:frontend_server"; do
         pid="${pid_cmd%%:*}"
         if [ -n "$pid" ] && is_ours "$pid" "${pid_cmd#*:}"; then
             kill "$pid" 2>/dev/null && stopped=true
@@ -173,7 +181,7 @@ export FRONTEND_PORT  # lets the backend's root page link to the UI
 BACKEND_PID=$!
 
 # Serves frontend/ plus a /config.js telling the UI which port the API is on
-"$PY" -u backend/frontend_server.py --port "$FRONTEND_PORT" --api-port "$BACKEND_PORT" \
+"$PY" -u -m backend.frontend_server --port "$FRONTEND_PORT" --api-port "$BACKEND_PORT" \
     > >(prefix "[frontend] ") 2>&1 &
 FRONTEND_PID=$!
 

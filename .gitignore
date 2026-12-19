@@ -34,9 +34,8 @@ wheels/
 .DS_Store
 
 # Project specific
-uploads/
-outputs/
 jobs/
+logs/
 *.pdf
 *.mp3
 *.wav
@@ -44,7 +43,7 @@ jobs/
 temp*
 *.log
 
-# Environment
+# Environment: .env is created from .env.example by SETUP.sh and is never committed
 .env
 .env.local
 .env.*.local
@@ -57,9 +56,6 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
-
-# Legacy
-legacy/
 
 # Frontend tests
 node_modules/
