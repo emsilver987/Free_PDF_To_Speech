@@ -239,13 +239,44 @@ def test_jobs_run_one_at_a_time_in_submission_order(tmp_path, settings, monkeypa
     assert max(overlap) == 1
 
 
-def test_list_jobs_newest_first_and_skips_unreadable(tmp_path, settings):
+def test_list_jobs_newest_first(tmp_path, settings):
     q = JobQueue(tmp_path / "jobs", settings, resume=False)
     q.save_job({"job_id": "old", "created_at": "2026-01-01T00:00:00", "status": "completed"})
     q.save_job({"job_id": "new", "created_at": "2026-02-01T00:00:00", "status": "failed"})
+    assert [j["job_id"] for j in q.list_jobs()] == ["new", "old"]
+
+
+def test_index_is_loaded_from_disk_at_startup_skipping_unreadable_files(tmp_path, settings):
+    setup = JobQueue(tmp_path / "jobs", settings, resume=False)
+    setup.save_job({"job_id": "kept", "created_at": "2026-01-01T00:00:00", "status": "completed"})
     (tmp_path / "jobs" / "corrupt").mkdir()
     (tmp_path / "jobs" / "corrupt" / "job.json").write_text("{not json")
-    assert [j["job_id"] for j in q.list_jobs()] == ["new", "old"]
+    (tmp_path / "jobs" / "no-id").mkdir()
+    (tmp_path / "jobs" / "no-id" / "job.json").write_text("{}")
+
+    restarted = JobQueue(tmp_path / "jobs", settings, resume=False)
+    assert [j["job_id"] for j in restarted.list_jobs()] == ["kept"]
+
+
+def test_status_lookups_use_the_index_not_the_disk(tmp_path, settings):
+    q = JobQueue(tmp_path / "jobs", settings, resume=False)
+    q.save_job({"job_id": "a", "status": "queued"})
+    (tmp_path / "jobs" / "a" / "job.json").unlink()      # the index still knows the job
+    assert q.get_job("a")["status"] == "queued"
+    assert q.list_jobs()[0]["job_id"] == "a"
+
+
+def test_get_job_returns_a_copy(tmp_path, settings):
+    q = JobQueue(tmp_path / "jobs", settings, resume=False)
+    q.save_job({"job_id": "a", "status": "queued"})
+    q.get_job("a")["status"] = "tampered"
+    assert q.get_job("a")["status"] == "queued"
+
+
+def test_job_status_activity():
+    assert [s.value for s in jq_module.JobStatus if jq_module.JobStatus.is_active(s.value)] == ["queued", "processing"]
+    assert not jq_module.JobStatus.is_active("completed")
+    assert not jq_module.JobStatus.is_active(None)
 
 
 def test_status_includes_server_side_elapsed_time(tmp_path, settings):
@@ -264,7 +295,7 @@ def submit(q, data=b"hello", name="a.txt", engine="gtts", voice=None, speed=1.0)
 
 def test_submit_saves_the_upload_and_queues_a_job(idle_queue):
     result = submit(idle_queue, b"document body", "notes.txt")
-    assert result["outcome"] == "queued"
+    assert (result["duplicate"], result["status"]) == (False, "queued")
     job = idle_queue.get_job(result["job_id"])
     assert (job["status"], job["filename"], job["engine"], job["speed"]) == ("queued", "notes.txt", "gtts", 1.0)
     assert (idle_queue.job_dir(result["job_id"]) / "notes.txt").read_bytes() == b"document body"
@@ -274,13 +305,14 @@ def test_submit_saves_the_upload_and_queues_a_job(idle_queue):
 def test_same_file_and_settings_while_waiting_or_running_is_not_queued_again(idle_queue):
     first = submit(idle_queue)
     second = submit(idle_queue, name="renamed.txt")     # same content, different name
-    assert second["outcome"] == "already_in_progress"
+    assert (second["duplicate"], second["status"]) == (True, "queued")
     assert second["job_id"] == first["job_id"]
     assert "Please wait for it to finish before submitting it again" in second["message"]
     assert len(idle_queue.list_jobs()) == 1
 
     idle_queue.update_job(first["job_id"], {"status": "processing"})
-    assert submit(idle_queue)["outcome"] == "already_in_progress"
+    running = submit(idle_queue)
+    assert (running["duplicate"], running["status"]) == (True, "processing")
 
 
 def test_finished_conversion_is_reused_not_reprocessed(idle_queue):
@@ -290,7 +322,7 @@ def test_finished_conversion_is_reused_not_reprocessed(idle_queue):
     idle_queue.update_job(first["job_id"], {"status": "completed", "output_file": "a.mp3"})
 
     again = submit(idle_queue)
-    assert again["outcome"] == "already_completed"
+    assert (again["duplicate"], again["status"]) == (True, "completed")
     assert again["job_id"] == first["job_id"]
     assert "nothing was processed again" in again["message"]
     assert len(idle_queue.list_jobs()) == 1
@@ -305,25 +337,34 @@ def test_finished_conversion_is_reused_not_reprocessed(idle_queue):
 def test_different_content_or_settings_is_a_new_job(idle_queue, change):
     first = submit(idle_queue)
     second = submit(idle_queue, **change)
-    assert second["outcome"] == "queued"
+    assert second["duplicate"] is False
     assert second["job_id"] != first["job_id"]
 
 
 def test_default_voice_spellings_are_the_same_conversion(idle_queue):
     submit(idle_queue, voice=None)
-    assert submit(idle_queue, voice="default")["outcome"] == "already_in_progress"
+    assert submit(idle_queue, voice="default")["duplicate"] is True
 
 
 def test_failed_jobs_can_be_submitted_again(idle_queue):
     first = submit(idle_queue)
     idle_queue.update_job(first["job_id"], {"status": "failed", "error": "boom"})
-    assert submit(idle_queue)["outcome"] == "queued"
+    assert submit(idle_queue)["duplicate"] is False
 
 
 def test_completed_job_whose_audio_is_gone_is_processed_again(idle_queue):
     first = submit(idle_queue)
     idle_queue.update_job(first["job_id"], {"status": "completed", "output_file": "gone.mp3"})
-    assert submit(idle_queue)["outcome"] == "queued"
+    assert submit(idle_queue)["duplicate"] is False
+
+
+def test_a_job_folder_deleted_by_hand_no_longer_counts_as_a_duplicate(idle_queue):
+    import shutil
+
+    first = submit(idle_queue)
+    shutil.rmtree(idle_queue.job_dir(first["job_id"]))      # the index still lists it
+    again = submit(idle_queue)
+    assert again["duplicate"] is False and again["job_id"] != first["job_id"]
 
 
 def test_submitting_when_the_jobs_folder_does_not_exist_yet(idle_queue):
@@ -331,7 +372,7 @@ def test_submitting_when_the_jobs_folder_does_not_exist_yet(idle_queue):
 
     shutil.rmtree(idle_queue.jobs_dir)
     assert idle_queue.find_by_fingerprint("anything") is None
-    assert submit(idle_queue)["outcome"] == "queued"      # the folder is created again
+    assert submit(idle_queue)["duplicate"] is False      # the folder is created again
 
 
 def test_simultaneous_submissions_of_the_same_file_create_one_job(idle_queue):
@@ -339,14 +380,14 @@ def test_simultaneous_submissions_of_the_same_file_create_one_job(idle_queue):
 
     def upload():
         barrier.wait()
-        outcomes.append(submit(idle_queue, b"same bytes")["outcome"])
+        outcomes.append(submit(idle_queue, b"same bytes")["duplicate"])
 
     threads = [threading.Thread(target=upload) for _ in range(8)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert sorted(outcomes) == ["already_in_progress"] * 7 + ["queued"]
+    assert sorted(outcomes) == [False] + [True] * 7        # exactly one real job
     assert len(idle_queue.list_jobs()) == 1
 
 
@@ -427,17 +468,15 @@ def test_estimate_learns_from_this_machines_finished_jobs(tmp_path, settings):
     q.save_job({"job_id": "other-engine", "status": "completed", "engine": "system",
                 "text_chars": 99999, "synthesis_seconds": 1})
     q.save_job({"job_id": "failed", "status": "failed", "engine": "gtts"})
-    (tmp_path / "jobs" / "bad").mkdir()
-    (tmp_path / "jobs" / "bad" / "job.json").write_text("nope")
     assert q.chars_per_second("gtts") == 200  # median
 
 
 def test_estimate_only_uses_recent_jobs(tmp_path, settings, monkeypatch):
     monkeypatch.setattr(jq_module, "LEARN_FROM_LAST_N_JOBS", 2)
     q = JobQueue(tmp_path / "jobs", settings, resume=False)
-    for i in range(5):
-        q.save_job({"job_id": f"j{i}", "status": "completed", "engine": "gtts",
-                    "text_chars": 1000, "synthesis_seconds": 10})
+    for i, seconds in enumerate([10, 10, 100, 100, 100]):    # newest two are the 10 s ones
+        q.save_job({"job_id": f"j{i}", "status": "completed", "engine": "gtts", "text_chars": 1000,
+                    "synthesis_seconds": seconds, "completed_at": f"2026-01-0{5 - i}T00:00:00"})
     assert q.chars_per_second("gtts") == 100
 
 
@@ -448,22 +487,6 @@ def test_job_json_is_valid_after_repeated_updates(tmp_path, settings):
         q.update_job("c", {"n": n})
         json.loads((tmp_path / "jobs" / "c" / "job.json").read_text())
     assert not list((tmp_path / "jobs" / "c").glob(".*.tmp"))
-
-
-def test_estimate_survives_a_job_folder_deleted_mid_scan(tmp_path, settings, monkeypatch):
-    q = JobQueue(tmp_path / "jobs", settings, resume=False)
-    q.save_job({"job_id": "keep", "status": "completed", "engine": "gtts",
-                "text_chars": 1000, "synthesis_seconds": 10})
-    q.save_job({"job_id": "gone", "status": "completed", "engine": "gtts"})
-    real_getmtime = jq_module.os.path.getmtime
-
-    def flaky_getmtime(path):
-        if "gone" in str(path):
-            raise FileNotFoundError(path)
-        return real_getmtime(path)
-
-    monkeypatch.setattr(jq_module.os.path, "getmtime", flaky_getmtime)
-    assert q.chars_per_second("gtts") == 100
 
 
 def test_learned_speed_excludes_audio_finishing_time(tmp_path, settings, monkeypatch):

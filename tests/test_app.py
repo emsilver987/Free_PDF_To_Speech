@@ -158,7 +158,7 @@ def test_convert_queues_runs_and_serves_the_audio(client):
     r = upload(client, "notes.md", b"# Notes\n\nRead **this**.\n\n```\ncode\n```", engine="gtts", voice="en")
     assert r.status_code == 202
     [job] = r.json["jobs"]
-    assert (job["filename"], job["outcome"]) == ("notes.md", "queued")
+    assert (job["filename"], job["duplicate"], job["status"]) == ("notes.md", False, "queued")
     assert r.json["queued"] == 1
 
     done = wait_done(client, job["job_id"])
@@ -217,7 +217,8 @@ def test_resubmitting_a_file_being_converted_tells_the_user_to_wait(client):
 
     assert second.status_code == 200               # nothing new was queued
     [dup] = second.json["jobs"]
-    assert dup["outcome"] == "already_in_progress" and dup["job_id"] == first["job_id"]
+    assert (dup["duplicate"], dup["job_id"]) == (True, first["job_id"])
+    assert dup["status"] in ("queued", "processing")
     assert "Please wait for it to finish before submitting it again" in dup["message"]
     assert second.json["queued"] == 0
 
@@ -233,7 +234,8 @@ def test_resubmitting_a_converted_file_reuses_the_audio(client):
 
     again = upload(client, "copy-of-report.txt", b"same")
     [dup] = again.json["jobs"]
-    assert (again.status_code, dup["outcome"], dup["job_id"]) == (200, "already_completed", first["job_id"])
+    assert (again.status_code, dup["duplicate"], dup["status"], dup["job_id"]) == (
+        200, True, "completed", first["job_id"])
     assert client.get(f"/api/download/{dup['job_id']}").status_code == 200
     assert len(client.spoken) == 1
 
@@ -242,7 +244,7 @@ def test_same_file_with_other_settings_is_converted_again(client):
     first = upload(client, "a.txt", b"same").json["jobs"][0]
     wait_done(client, first["job_id"])
     second = upload(client, "a.txt", b"same", speed="1.5")
-    assert second.status_code == 202 and second.json["jobs"][0]["outcome"] == "queued"
+    assert second.status_code == 202 and second.json["jobs"][0]["duplicate"] is False
 
 
 def test_batch_with_a_duplicate_is_summarised(client):
@@ -250,7 +252,7 @@ def test_batch_with_a_duplicate_is_summarised(client):
     upload(client, "a.txt", b"one")
     r = upload_many(client, [("a.txt", b"one"), ("b.txt", b"two")])
     assert r.status_code == 202
-    assert [j["outcome"] for j in r.json["jobs"]] == ["already_in_progress", "queued"]
+    assert [j["duplicate"] for j in r.json["jobs"]] == [True, False]
     assert "1 file(s) queued" in r.json["message"] and "1 file(s) skipped" in r.json["message"]
     client.gate.set()
 
@@ -258,7 +260,7 @@ def test_batch_with_a_duplicate_is_summarised(client):
 def test_the_same_file_twice_in_one_request_is_converted_once(client):
     client.gate.clear()
     r = upload_many(client, [("a.txt", b"dup"), ("again.txt", b"dup")])
-    assert [j["outcome"] for j in r.json["jobs"]] == ["queued", "already_in_progress"]
+    assert [j["duplicate"] for j in r.json["jobs"]] == [False, True]
     client.gate.set()
 
 

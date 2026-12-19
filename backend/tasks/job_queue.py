@@ -10,8 +10,16 @@ Paths inside job.json are relative to the job folder, so moving the project
 doesn't break old jobs. Jobs left queued or interrupted mid-conversion are
 resumed automatically when the server starts.
 
-One worker thread runs one job at a time, in the order they were submitted.
-Submitting a file that is already queued, running or converted (same content and
+In memory the queue keeps an index, loaded from those folders at start-up and
+written through to job.json on every change:
+
+    _jobs          job_id      -> job record (status, settings, progress ...)
+    _fingerprints  fingerprint -> [job_id, ...]   (to spot duplicate submissions)
+    queue          FIFO of job_ids waiting for the worker
+
+so status polls and duplicate checks are dictionary lookups, not folder scans. One
+lock guards the index. One worker thread runs one job at a time, in submission order.
+Submitting a file that is already queued, running or converted (same content and the
 same engine, voice and speed) does not create a second job.
 """
 
@@ -25,6 +33,7 @@ import statistics
 import threading
 import uuid
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 
 from ..converters.pipeline import STAGE_FINISHING, STAGE_SYNTHESIZING, convert_document
@@ -33,12 +42,20 @@ logger = logging.getLogger(__name__)
 
 JOB_FILE = "job.json"
 
-# What happened to a submitted file
-OUTCOME_QUEUED = "queued"
-OUTCOME_ALREADY_COMPLETED = "already_completed"
-OUTCOME_ALREADY_IN_PROGRESS = "already_in_progress"
 
-ACTIVE_STATUSES = ("queued", "processing")
+class JobStatus(str, Enum):
+    """Where a job is in its life. Stored in job.json as the plain lowercase string."""
+
+    QUEUED = "queued"          # waiting for the worker
+    PROCESSING = "processing"  # the worker is converting it
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+    @staticmethod
+    def is_active(status):
+        """True while a job still needs (or is getting) the worker: queued or processing"""
+        return status in (JobStatus.QUEUED.value, JobStatus.PROCESSING.value)
+
 
 # Typical speech-synthesis throughput (characters/second) used until this machine
 # has finished a few jobs of its own. gTTS makes one web request per ~100 chars;
@@ -75,21 +92,44 @@ def conversion_fingerprint(content_hash, engine, voice, speed):
 
 
 class JobQueue:
-    """Manages conversion jobs: persistence, the background worker, progress"""
+    """Manages conversion jobs: the in-memory index, persistence, the worker, progress"""
 
     def __init__(self, jobs_dir, settings, resume=True):
         self.jobs_dir = Path(jobs_dir)
         self.settings = settings
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.queue = queue.Queue()
-        # Serialises "is this file already known?" + "create the job", so two uploads
-        # of the same file arriving together can't both start a conversion
-        self._submit_lock = threading.Lock()
+        # Guards _jobs and _fingerprints, and makes "is this file already known?" +
+        # "create the job" one step, so two uploads of the same file arriving together
+        # can't both start a conversion
+        self._lock = threading.RLock()
+        self._jobs = {}
+        self._fingerprints = {}
+        self._load_index()
         if resume:
             self.resume_pending()
 
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
+
+    # --- the index ----------------------------------------------------------------
+
+    def _load_index(self):
+        """Read every job.json once, at start-up"""
+        for job_file in self.jobs_dir.glob(f"*/{JOB_FILE}"):
+            try:
+                job = json.loads(job_file.read_text())
+                self._index(job["job_id"], job)
+            except (OSError, ValueError, KeyError):
+                logger.warning("Skipping unreadable job file %s", job_file)
+
+    def _index(self, job_id, job):
+        self._jobs[job_id] = job
+        fingerprint = job.get("fingerprint")
+        if fingerprint:
+            ids = self._fingerprints.setdefault(fingerprint, [])
+            if job_id not in ids:
+                ids.append(job_id)
 
     # --- storage ------------------------------------------------------------------
 
@@ -99,18 +139,20 @@ class JobQueue:
         return self.jobs_dir / job_id
 
     def save_job(self, job_data):
-        """Persist job metadata so it can be looked up by status/download endpoints.
+        """Record a job in the index and persist it to its job.json.
 
-        Written to a temp file and renamed into place: os.replace is atomic, so a
-        concurrent status poll never sees a half-written (or truncated, empty) file.
+        Written to a temp file and renamed into place: os.replace is atomic, so a crash
+        mid-write never leaves a truncated job.json behind.
         """
-        folder = self.job_dir(job_data["job_id"])
-        folder.mkdir(parents=True, exist_ok=True)
-        job_file = folder / JOB_FILE
-        tmp_file = folder / f".{JOB_FILE}.{threading.get_ident()}.tmp"
-        with open(tmp_file, "w") as f:
-            json.dump(job_data, f, indent=2)
-        os.replace(tmp_file, job_file)
+        job_id = job_data["job_id"]
+        folder = self.job_dir(job_id)
+        with self._lock:
+            self._index(job_id, dict(job_data))
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp_file = folder / f".{JOB_FILE}.tmp"
+            with open(tmp_file, "w") as f:
+                json.dump(job_data, f, indent=2)
+            os.replace(tmp_file, folder / JOB_FILE)
 
     def enqueue(self, job_data):
         """Save a job and add it to the queue"""
@@ -119,15 +161,16 @@ class JobQueue:
         logger.info("Queued job %s (%s)", job_data["job_id"], job_data.get("filename"))
 
     def get_job(self, job_id):
-        """Get job metadata and status"""
-        job_file = self.job_dir(job_id) / JOB_FILE
-        if not job_file.exists():
-            raise KeyError(f"Job not found: {job_id}")
-        with open(job_file, "r") as f:
-            return json.load(f)
+        """A copy of the job's record (KeyError if there is no such job)"""
+        self.job_dir(job_id)   # rejects ids that could point outside the jobs folder
+        with self._lock:
+            try:
+                return dict(self._jobs[job_id])
+            except KeyError:
+                raise KeyError(f"Job not found: {job_id}") from None
 
     def get_job_status(self, job_id):
-        """Job metadata plus elapsed_seconds for running jobs.
+        """Job record plus elapsed_seconds for running jobs.
 
         Elapsed time is measured here on the server so clients with a skewed clock
         (e.g. a phone on the LAN) still show correct progress.
@@ -135,20 +178,17 @@ class JobQueue:
         return self._with_elapsed(self.get_job(job_id))
 
     def list_jobs(self):
-        """Every job on disk, newest first (includes previous sessions)"""
-        jobs = []
-        for job_file in self.jobs_dir.glob(f"*/{JOB_FILE}"):
-            try:
-                jobs.append(self._with_elapsed(json.loads(job_file.read_text())))
-            except (OSError, ValueError):
-                logger.warning("Skipping unreadable job file %s", job_file)
+        """Every job, newest first (includes previous sessions)"""
+        with self._lock:
+            jobs = [self._with_elapsed(dict(job)) for job in self._jobs.values()]
         return sorted(jobs, key=lambda j: j.get("created_at") or "", reverse=True)
 
     def update_job(self, job_id, updates):
-        """Update job metadata"""
-        job_data = self.get_job(job_id)
-        job_data.update(updates)
-        self.save_job(job_data)
+        """Merge updates into a job's record and persist it"""
+        with self._lock:
+            job_data = self.get_job(job_id)
+            job_data.update(updates)
+            self.save_job(job_data)
 
     def output_path(self, job_id):
         """Absolute path of a completed job's audio, or None"""
@@ -157,7 +197,7 @@ class JobQueue:
 
     @staticmethod
     def _with_elapsed(job):
-        if job.get("status") == "processing" and job.get("started_at"):
+        if job.get("status") == JobStatus.PROCESSING.value and job.get("started_at"):
             job["elapsed_seconds"] = round(_seconds_since(job["started_at"]), 1)
         return job
 
@@ -166,25 +206,24 @@ class JobQueue:
     def submit(self, stream, filename, source_file, engine, voice, speed):
         """Queue a conversion of an uploaded file unless it is already known.
 
-        The jobs folder is checked first: if the same content with the same engine,
-        voice and speed is queued, running, or already converted (audio still on
-        disk), no new job is created. Returns a dict with the filename, job_id,
-        outcome (OUTCOME_*) and a message for the user.
+        If the same content with the same engine, voice and speed is queued, running,
+        or already converted (audio still on disk), no new job is created. Returns a
+        dict: filename, job_id, duplicate (True if an existing job was found), status
+        (that job's status) and a message for the user.
         """
         fingerprint = conversion_fingerprint(hash_stream(stream), engine, voice, speed)
 
-        with self._submit_lock:
+        with self._lock:
             existing = self.find_by_fingerprint(fingerprint)
             if existing:
-                status = existing["status"]
-                outcome = (OUTCOME_ALREADY_IN_PROGRESS if status in ACTIVE_STATUSES
-                           else OUTCOME_ALREADY_COMPLETED)
-                logger.info("Not queuing %s again: job %s is %s", filename, existing["job_id"], status)
+                logger.info("Not queuing %s again: job %s is %s",
+                            filename, existing["job_id"], existing["status"])
                 return {
                     "filename": filename,
                     "job_id": existing["job_id"],
-                    "outcome": outcome,
-                    "message": self._duplicate_message(filename, status),
+                    "duplicate": True,
+                    "status": existing["status"],
+                    "message": self._duplicate_message(filename, existing["status"]),
                 }
 
             job_id = str(uuid.uuid4())
@@ -200,29 +239,35 @@ class JobQueue:
                 "engine": engine,
                 "voice": voice,
                 "speed": speed,
-                "status": "queued",
+                "status": JobStatus.QUEUED.value,
                 "created_at": _now().isoformat(),
                 "started_at": None,
                 "completed_at": None,
                 "output_file": None,
                 "error": None,
             })
-        return {"filename": filename, "job_id": job_id, "outcome": OUTCOME_QUEUED,
-                "message": f"{filename} was added to the queue."}
+        return {"filename": filename, "job_id": job_id, "duplicate": False,
+                "status": JobStatus.QUEUED.value, "message": f"{filename} was added to the queue."}
 
     def find_by_fingerprint(self, fingerprint):
-        """A queued/running job, or a completed one whose audio still exists, for this conversion"""
-        if not self.jobs_dir.is_dir():
-            return None
-        completed = None
-        for job in self.list_jobs():
-            if job.get("fingerprint") != fingerprint:
-                continue
-            if job.get("status") in ACTIVE_STATUSES:
-                return job
-            if job.get("status") == "completed" and completed is None and self._has_audio(job):
-                completed = job
-        return completed
+        """A queued/running job, or a completed one whose audio still exists, for this conversion.
+
+        The index says what was submitted; the jobs folder says what still exists. A job
+        whose folder (or audio) has since been deleted by hand doesn't count.
+        """
+        with self._lock:
+            completed = None
+            for job_id in self._fingerprints.get(fingerprint, []):
+                job = self._jobs[job_id]
+                if not self.job_dir(job_id).is_dir():
+                    continue
+                if JobStatus.is_active(job.get("status")):
+                    return dict(job)
+                if (job.get("status") == JobStatus.COMPLETED.value and self._has_audio(job)
+                        and (completed is None
+                             or (job.get("completed_at") or "") > (completed.get("completed_at") or ""))):
+                    completed = job
+            return dict(completed) if completed else None
 
     def _has_audio(self, job):
         name = job.get("output_file")
@@ -230,7 +275,7 @@ class JobQueue:
 
     @staticmethod
     def _duplicate_message(filename, status):
-        if status in ACTIVE_STATUSES:
+        if JobStatus.is_active(status):
             return (f"{filename} is already being converted with these settings. "
                     "Please wait for it to finish before submitting it again.")
         return (f"{filename} was already converted with these settings, so nothing was "
@@ -240,13 +285,14 @@ class JobQueue:
 
     def resume_pending(self):
         """Re-queue jobs left queued, or interrupted while processing, last session"""
-        pending = [j for j in self.list_jobs() if j.get("status") in ACTIVE_STATUSES]
+        with self._lock:
+            pending = [dict(j) for j in self._jobs.values() if JobStatus.is_active(j.get("status"))]
         for job in sorted(pending, key=lambda j: j.get("created_at") or ""):
-            if job["status"] == "processing":
+            if job["status"] == JobStatus.PROCESSING.value:
                 logger.info("Restarting interrupted job %s", job["job_id"])
                 self._remove_partial_output(self.job_dir(job["job_id"]))
                 job.pop("elapsed_seconds", None)
-                job.update({"status": "queued", "stage": None, "started_at": None,
+                job.update({"status": JobStatus.QUEUED.value, "stage": None, "started_at": None,
                             "estimated_seconds": None, "chunks_done": None,
                             "chunks_total": None, "notice": None, "resumed": True})
             self.enqueue(job)
@@ -267,25 +313,12 @@ class JobQueue:
 
     def chars_per_second(self, engine):
         """Synthesis speed for an engine: median of recent finished jobs, else a default"""
-        rates = []
-
-        def mtime(path):
-            try:
-                return os.path.getmtime(path)
-            except OSError:  # folder deleted since the glob
-                return 0
-
-        job_files = sorted(self.jobs_dir.glob(f"*/{JOB_FILE}"), key=mtime, reverse=True)
-        for job_file in job_files[:200]:
-            try:
-                job = json.loads(job_file.read_text())
-            except (OSError, ValueError):
-                continue
-            if (job.get("status") == "completed" and job.get("engine") == engine
-                    and job.get("text_chars") and job.get("synthesis_seconds")):
-                rates.append(job["text_chars"] / job["synthesis_seconds"])
-            if len(rates) >= LEARN_FROM_LAST_N_JOBS:
-                break
+        with self._lock:
+            finished = [j for j in self._jobs.values()
+                        if j.get("status") == JobStatus.COMPLETED.value and j.get("engine") == engine
+                        and j.get("text_chars") and j.get("synthesis_seconds")]
+        finished.sort(key=lambda j: j.get("completed_at") or j.get("created_at") or "", reverse=True)
+        rates = [j["text_chars"] / j["synthesis_seconds"] for j in finished[:LEARN_FROM_LAST_N_JOBS]]
         if rates:
             return statistics.median(rates)
         return DEFAULT_CHARS_PER_SECOND.get(engine, FALLBACK_CHARS_PER_SECOND)
@@ -304,7 +337,7 @@ class JobQueue:
         job_data = self.get_job(job_id)
         folder = self.job_dir(job_id)
         started_at = _now()
-        self.update_job(job_id, {"status": "processing", "stage": None, "error": None,
+        self.update_job(job_id, {"status": JobStatus.PROCESSING.value, "stage": None, "error": None,
                                  "started_at": started_at.isoformat(), "notice": None,
                                  "chunks_done": None, "chunks_total": None})
         timings = {}
@@ -349,7 +382,7 @@ class JobQueue:
                 shutil.move(str(audio), str(final_path))
         except Exception as e:
             self.update_job(job_id, {
-                "status": "failed",
+                "status": JobStatus.FAILED.value,
                 "completed_at": _now().isoformat(),
                 "error": str(e),
                 "notice": None,
@@ -358,7 +391,7 @@ class JobQueue:
 
         finished = _now()
         updates = {
-            "status": "completed",
+            "status": JobStatus.COMPLETED.value,
             "completed_at": finished.isoformat(),
             "duration_seconds": round((finished - started_at).total_seconds(), 1),
             "output_file": final_path.name,

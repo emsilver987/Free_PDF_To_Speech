@@ -87,25 +87,27 @@ speed, an unknown engine, a voice the engine doesn't have. An upload over `MAX_U
 (whole request) returns `413`.
 
 **Duplicates are not processed twice.** Before queuing, the jobs folder is checked for the
-same file *content* converted with the same engine, voice and speed:
+same file *content* converted with the same engine, voice and speed. Each file in the response
+has a `duplicate` flag and the `status` of the job it refers to:
 
-| Outcome | Meaning |
-|---------|---------|
-| `queued` | A new job was created |
-| `already_in_progress` | The same conversion is queued or running. Nothing new was queued; the client should tell the user to wait for it to finish before submitting again |
-| `already_completed` | The same conversion already finished and its audio is still on disk. Nothing was processed again; download it with the returned `job_id` |
+| `duplicate` | `status` | Meaning |
+|-------------|----------|---------|
+| `false` | `queued` | A new job was created |
+| `true` | `queued` or `processing` | The same conversion is already waiting or running. Nothing new was queued; the client should tell the user to wait for it to finish before submitting again |
+| `true` | `completed` | The same conversion already finished and its audio is still on disk. Nothing was processed again; download it with the returned `job_id` |
 
 A previous *failed* job doesn't count: submitting again retries it. Changing the engine,
-voice or speed is a different conversion and is queued.
+voice or speed is a different conversion and is queued. A job whose folder was deleted by
+hand no longer counts either.
 
 **Response** — `202` if at least one job was queued, otherwise `200`:
 
 ```json
 {
   "jobs": [
-    { "filename": "report.pdf", "job_id": "uuid-1", "outcome": "queued",
+    { "filename": "report.pdf", "job_id": "uuid-1", "duplicate": false, "status": "queued",
       "message": "report.pdf was added to the queue." },
-    { "filename": "notes.md", "job_id": "uuid-2", "outcome": "already_in_progress",
+    { "filename": "notes.md", "job_id": "uuid-2", "duplicate": true, "status": "processing",
       "message": "notes.md is already being converted with these settings. Please wait for it to finish before submitting it again." }
   ],
   "queued": 1,
@@ -181,7 +183,7 @@ Errors are JSON with an `error` field:
 
 | Status | Meaning |
 |--------|---------|
-| `200` | OK (for `/convert`: nothing new was queued, see each job's `outcome`) |
+| `200` | OK (for `/convert`: nothing new was queued, see each job's `duplicate` and `status`) |
 | `202` | At least one job was queued |
 | `400` | Invalid input or job not ready |
 | `404` | Unknown job or file |

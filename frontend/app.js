@@ -24,6 +24,9 @@ const FALLBACK_OPTIONS = {
 };
 let options = FALLBACK_OPTIONS;
 
+// A job that still needs (or is getting) the worker; mirrors JobStatus.is_active in the backend
+const isActive = status => status === "queued" || status === "processing";
+
 // Escape user/server-provided text (file names, error messages) before putting it in HTML
 function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, c => ({
@@ -324,10 +327,9 @@ function validateSubmission() {
 // One alert for a whole submission: queued files, files already running (wait!), files already done
 function summarizeOutcomes(data) {
     const jobs = data.jobs || [];
-    const withOutcome = outcome => jobs.filter(j => j.outcome === outcome);
-    const queued = withOutcome("queued");
-    const running = withOutcome("already_in_progress");
-    const done = withOutcome("already_completed");
+    const queued = jobs.filter(j => !j.duplicate);
+    const running = jobs.filter(j => j.duplicate && isActive(j.status));
+    const done = jobs.filter(j => j.duplicate && !isActive(j.status));
 
     const parts = [];
     if (queued.length > 0) parts.push(`${queued.length} file(s) queued for conversion.`);
@@ -479,7 +481,7 @@ async function refreshJobs() {
         jobsList.replaceChildren(...jobs.map(renderJob));
     }
 
-    const active = jobs.some(j => j.status === "queued" || j.status === "processing");
+    const active = jobs.some(j => isActive(j.status));
     const jobsTabOpen = document.getElementById("jobs-tab").classList.contains("active");
     if (active && jobsTabOpen) {
         jobsPollTimer = setTimeout(refreshJobs, JOBS_POLL_MS);

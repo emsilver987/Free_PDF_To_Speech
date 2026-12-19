@@ -15,7 +15,7 @@ from .config import Settings
 from .converters.document_processor import SUPPORTED_EXTENSIONS, DocumentProcessor
 from .converters.tts_engine import TTSEngine
 from .logging_config import configure_logging
-from .tasks.job_queue import OUTCOME_QUEUED, JobQueue
+from .tasks.job_queue import JobQueue
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +229,7 @@ def convert():
 
     Nothing is queued unless every file and parameter is valid. Files that are already
     queued, running or converted with the same settings are not processed again; each
-    file's outcome says which case it was.
+    file's `duplicate` flag and `status` say which case it was.
     """
     uploads = [f for f in request.files.getlist("files") if f.filename]
     if not uploads:
@@ -250,7 +250,7 @@ def convert():
                        engine, voice, speed)
         for upload in uploads
     ]
-    queued = sum(r["outcome"] == OUTCOME_QUEUED for r in results)
+    queued = sum(not r["duplicate"] for r in results)
     skipped = len(results) - queued
     message = f"{queued} file(s) queued for conversion."
     if skipped:

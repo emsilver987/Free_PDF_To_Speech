@@ -370,7 +370,7 @@ describe("API status banner", () => {
 });
 
 describe("converting", () => {
-    const queuedJob = (name, id = "j1") => ({ filename: name, job_id: id, outcome: "queued", message: "Queued" });
+    const queuedJob = (name, id = "j1") => ({ filename: name, job_id: id, duplicate: false, status: "queued", message: "Queued" });
 
     async function ready() {
         await app.loadOptions();
@@ -404,10 +404,10 @@ describe("converting", () => {
         expect(fetch).toHaveBeenCalledWith(`${API}/jobs`);
     });
 
-    test("already_in_progress tells the user to wait (warning, not success)", async () => {
+    test("a duplicate that is queued or processing tells the user to wait (warning, not success)", async () => {
         const message = "a.txt is already being converted - please wait for it to finish before submitting it again.";
         routes[`${API}/convert`] = () => jsonResponse({
-            jobs: [{ filename: "a.txt", job_id: "j9", outcome: "already_in_progress", message }], queued: 0 }, 200);
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "processing", message }], queued: 0 }, 200);
         await ready();
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
@@ -416,10 +416,20 @@ describe("converting", () => {
         expect($("#jobs-tab").classList.contains("active")).toBe(true);
     });
 
-    test("already_completed is an info message pointing at the Jobs tab", async () => {
+    test("a duplicate that is only waiting in the queue is also a wait warning", async () => {
+        const message = "a.txt is already being converted. Please wait.";
+        routes[`${API}/convert`] = () => jsonResponse({
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "queued", message }], queued: 0 }, 200);
+        await ready();
+        app.handleFiles([file("a.txt")]);
+        await app.convertFiles();
+        expect($("#alert").className).toContain("alert-warning");
+    });
+
+    test("a duplicate that already completed is an info message pointing at the Jobs tab", async () => {
         const message = "a.txt was already converted with these settings - download it from the Jobs tab.";
         routes[`${API}/convert`] = () => jsonResponse({
-            jobs: [{ filename: "a.txt", job_id: "j9", outcome: "already_completed", message }], queued: 0 }, 200);
+            jobs: [{ filename: "a.txt", job_id: "j9", duplicate: true, status: "completed", message }], queued: 0 }, 200);
         await ready();
         app.handleFiles([file("a.txt")]);
         await app.convertFiles();
@@ -432,8 +442,8 @@ describe("converting", () => {
             jobs: [
                 queuedJob("a.txt", "1"),
                 queuedJob("b.txt", "2"),
-                { filename: "c.txt", job_id: "3", outcome: "already_in_progress", message: "c.txt: wait." },
-                { filename: "d.txt", job_id: "4", outcome: "already_completed", message: "d.txt: done." },
+                { filename: "c.txt", job_id: "3", duplicate: true, status: "processing", message: "c.txt: wait." },
+                { filename: "d.txt", job_id: "4", duplicate: true, status: "completed", message: "d.txt: done." },
             ], queued: 2 }, 202);
         await ready();
         app.handleFiles([file("a.txt"), file("b.txt"), file("c.txt"), file("d.txt")]);
