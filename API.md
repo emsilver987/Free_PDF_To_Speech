@@ -31,6 +31,10 @@ the job is `completed`. Jobs live on disk, so they also survive a server restart
 | POST | `/api/convert` | Queue one or more documents for conversion |
 | GET | `/api/jobs` | Every job on disk, newest first (includes earlier sessions) |
 | GET | `/api/jobs/<job_id>` | One job's status and progress |
+| POST | `/api/jobs/<job_id>/cancel` | Stop a queued or running job |
+| POST | `/api/jobs/<job_id>/retry` | Run a failed or cancelled job again |
+| DELETE | `/api/jobs/<job_id>` | Delete a finished job with its document and audio |
+| GET | `/api/sample` | A few seconds of speech to preview an engine, voice and speed |
 | GET | `/api/download/<job_id>` | The finished audio file |
 
 `GET /` returns the health payload plus a link to the web UI.
@@ -145,7 +149,9 @@ hand no longer counts either.
 }
 ```
 
-- `status`: `queued`, `processing`, `completed` or `failed` (`error` says why).
+- `status`: `queued`, `processing`, `completed`, `failed` or `cancelled` (`error` says why a job failed).
+- `cancel_requested`: true while a running job has been asked to stop and is finishing its current part.
+- `retries`: how many times the job was run again with `/retry`.
 - `stage` (while processing): `extracting`, `synthesizing`, `finishing_audio`.
 - `chunks_done` / `chunks_total`: progress through the text pieces while synthesizing.
 - `notice`: set only while a piece is being retried after a rate limit or network error;
@@ -155,6 +161,36 @@ hand no longer counts either.
 - `resumed`: the job was restarted after a server restart.
 
 An unknown id returns `404`.
+
+### POST /api/jobs/{job_id}/cancel
+
+Stops a job. A **queued** job is cancelled at once (`status: "cancelled"`). A **running** job
+is asked to stop: it returns immediately with `cancel_requested: true` and halts before its
+next part, or as soon as a rate-limit wait ends, so it can take a few seconds (a part that is
+already being sent to the TTS engine finishes first). If the audio is already being post-processed
+the job simply completes. A job that already finished returns `409`.
+
+### POST /api/jobs/{job_id}/retry
+
+Runs a `failed` or `cancelled` job again, in place: same job id, folder and settings, `status`
+back to `queued`, `retries` incremented. Returns `202` with the job. Any other state returns
+`409`, and so does a job whose identical conversion was submitted again in the meantime (use
+that job instead).
+
+### DELETE /api/jobs/{job_id}
+
+Removes a `completed`, `failed` or `cancelled` job: its record, its folder, the document and
+the audio. `{"deleted": "<job_id>"}` on success. A `queued` or `processing` job returns `409`
+(cancel it first). Once deleted, the same file can be converted again.
+
+Unknown job ids return `404` for all three.
+
+### GET /api/sample
+
+Query parameters `engine`, `voice` and `speed`, validated exactly like `/api/convert` (`400`
+on invalid input). Returns a short spoken sentence in the voice's language as `audio/mpeg`
+(`audio/wav` without ffmpeg). Samples are cached in memory per engine, voice and speed, and
+a rate-limited sample retries only once; a failure returns `502`.
 
 ### GET /api/download/{job_id}
 
@@ -187,7 +223,9 @@ Errors are JSON with an `error` field:
 | `202` | At least one job was queued |
 | `400` | Invalid input or job not ready |
 | `404` | Unknown job or file |
+| `409` | The job is in the wrong state for that action (e.g. deleting a running job) |
 | `413` | Upload larger than `MAX_UPLOAD_MB` |
+| `502` | The TTS engine failed while making a sample |
 | `500` | Unexpected server error (details in `logs/document_to_speech.log`) |
 
 ## Example

@@ -767,6 +767,277 @@ describe("jobs tab", () => {
     });
 });
 
+describe("job buttons", () => {
+    const base = { created_at: "2026-01-02T10:00:00" };
+    const JOBS = [
+        { ...base, job_id: "busy", filename: "book.epub", status: "processing", stage: "synthesizing",
+          elapsed_seconds: 30, estimated_seconds: 120 },
+        { ...base, job_id: "wait", filename: "next.txt", status: "queued" },
+        { ...base, job_id: "done", filename: "report.pdf", status: "completed", duration_seconds: 75 },
+        { ...base, job_id: "bad", filename: "bad.txt", status: "failed", error: "boom" },
+        { ...base, job_id: "off", filename: "stopped.md", status: "cancelled" },
+        { ...base, job_id: "stopping", filename: "slow.pdf", status: "processing", cancel_requested: true,
+          elapsed_seconds: 10, estimated_seconds: 100 },
+    ];
+
+    const buttons = (id) => $$(`#job-${id} .job-actions button`).map((b) => b.textContent);
+
+    async function openJobsTab(jobs = JOBS) {
+        routes[`${API}/jobs`] = jest.fn(() => jsonResponse({ jobs }));
+        $('[data-tab="jobs"]').click();
+        await flush();
+    }
+
+    const click = async (id, kind) => {
+        $(`#job-${id} [data-job-action="${kind}"]`).click();
+        await flush();
+    };
+
+    beforeEach(() => {
+        window.confirm = jest.fn(() => true);
+    });
+
+    test("each state offers the actions that make sense for it", async () => {
+        await openJobsTab();
+        expect(buttons("busy")).toEqual(["Cancel"]);
+        expect(buttons("wait")).toEqual(["Cancel"]);
+        expect(buttons("done")).toEqual(["Download", "Delete"]);
+        expect(buttons("bad")).toEqual(["Retry", "Delete"]);
+        expect(buttons("off")).toEqual(["Retry", "Delete"]);
+    });
+
+    test("a job that is being cancelled shows it and can't be cancelled twice", async () => {
+        await openJobsTab();
+        expect(buttons("stopping")).toEqual(["Cancelling…"]);
+        expect($("#job-stopping [data-job-action]").disabled).toBe(true);
+        expect($("#job-stopping .job-eta").textContent).toContain("Cancelling");
+    });
+
+    test("a cancelled job is labelled as such", async () => {
+        await openJobsTab();
+        expect($("#job-off .job-status").textContent).toBe("CANCELLED");
+        expect($("#job-off .job-status").className).toContain("status-cancelled");
+        expect($("#job-off .job-eta").textContent).toBe("Cancelled");
+        expect(app.jobProgress({ status: "cancelled" })).toEqual({ percent: 0, text: "Cancelled" });
+    });
+
+    test("cancel POSTs to the job, confirms, and refreshes the list", async () => {
+        routes[`${API}/jobs/busy/cancel`] = () => jsonResponse({ job_id: "busy", status: "processing" });
+        await openJobsTab();
+        routes[`${API}/jobs`].mockClear();
+        await click("busy", "cancel");
+
+        expect(fetch).toHaveBeenCalledWith(`${API}/jobs/busy/cancel`, { method: "POST" });
+        expect($("#alert").className).toContain("alert-success");
+        expect($("#alert").textContent).toBe("Cancel requested.");
+        expect(routes[`${API}/jobs`]).toHaveBeenCalled();
+        expect(window.confirm).not.toHaveBeenCalled();         // cancelling needs no confirmation
+    });
+
+    test("retry POSTs to the job and refreshes the list", async () => {
+        routes[`${API}/jobs/bad/retry`] = () => jsonResponse({ job_id: "bad", status: "queued" }, 202);
+        await openJobsTab();
+        routes[`${API}/jobs`].mockClear();
+        await click("bad", "retry");
+
+        expect(fetch).toHaveBeenCalledWith(`${API}/jobs/bad/retry`, { method: "POST" });
+        expect($("#alert").textContent).toBe("Job queued to run again.");
+        expect(routes[`${API}/jobs`]).toHaveBeenCalled();
+    });
+
+    test("delete asks first, then sends DELETE and refreshes", async () => {
+        routes[`${API}/jobs/done`] = () => jsonResponse({ deleted: "done" });
+        await openJobsTab();
+        routes[`${API}/jobs`].mockClear();
+        await click("done", "delete");
+
+        expect(window.confirm).toHaveBeenCalledWith("Delete report.pdf and its audio? This can't be undone.");
+        expect(fetch).toHaveBeenCalledWith(`${API}/jobs/done`, { method: "DELETE" });
+        expect($("#alert").textContent).toBe("Job deleted.");
+        expect(routes[`${API}/jobs`]).toHaveBeenCalled();
+    });
+
+    test("declining the delete confirmation changes nothing", async () => {
+        window.confirm = jest.fn(() => false);
+        await openJobsTab();
+        fetch.mockClear();
+        await click("done", "delete");
+        expect(fetch).not.toHaveBeenCalled();
+        expect($("#alert").className).not.toContain("show");
+    });
+
+    test("a refused action shows the server's reason and still refreshes", async () => {
+        routes[`${API}/jobs/busy/cancel`] = () => jsonResponse({ error: "Only queued or running jobs can be cancelled" }, 409);
+        await openJobsTab();
+        routes[`${API}/jobs`].mockClear();
+        await click("busy", "cancel");
+        expect($("#alert").className).toContain("alert-error");
+        expect($("#alert").textContent).toBe("Only queued or running jobs can be cancelled");
+        expect(routes[`${API}/jobs`]).toHaveBeenCalled();
+    });
+
+    test("a refusal without a JSON body gets a generic message", async () => {
+        routes[`${API}/jobs/bad/retry`] = () => Promise.resolve({ ok: false, status: 502, json: () => Promise.reject(new Error("html")) });
+        await openJobsTab();
+        await click("bad", "retry");
+        expect($("#alert").textContent).toBe("Could not retry the job (HTTP 502)");
+    });
+
+    test("an unreachable API is explained", async () => {
+        await openJobsTab();
+        await click("bad", "retry");            // no mock for the retry URL -> fetch rejects
+        expect($("#alert").className).toContain("alert-error");
+        expect($("#alert").textContent).toContain("Connection error");
+    });
+
+    test("an unknown action does nothing", async () => {
+        await openJobsTab();
+        fetch.mockClear();
+        await app.runJobAction("done", "explode");
+        expect(fetch).not.toHaveBeenCalled();
+    });
+
+    test("job and file names with markup can't break the buttons", async () => {
+        await openJobsTab([{ ...base, job_id: 'x"y', filename: '"><img src=x>.txt', status: "failed", error: "e" }]);
+        expect($(".job-item img")).toBeNull();
+        expect($('[data-job-action="delete"]').dataset.jobName).toBe('"><img src=x>.txt');
+    });
+});
+
+describe("play sample", () => {
+    let audios;
+
+    function sampleResponse() {
+        return Promise.resolve({ ok: true, status: 200, blob: () => Promise.resolve(new Blob(["mp3"])) });
+    }
+
+    beforeEach(async () => {
+        audios = [];
+        global.Audio = jest.fn(function (url) {
+            this.url = url;
+            this.listeners = {};
+            this.addEventListener = (name, fn) => { this.listeners[name] = fn; };
+            this.pause = jest.fn();
+            this.play = jest.fn(() => Promise.resolve());
+            audios.push(this);
+        });
+        URL.createObjectURL = jest.fn(() => "blob:sample");
+        URL.revokeObjectURL = jest.fn();
+        routes[`${API}/sample?engine=gtts&voice=en&speed=1`] = jest.fn(sampleResponse);
+        document.dispatchEvent(new Event("DOMContentLoaded"));
+        await flush();
+    });
+
+    const press = async () => { $("#sampleBtn").click(); await flush(); };
+
+    test("sits next to the voice list", () => {
+        expect($(".voice-row #voice")).not.toBeNull();
+        expect($(".voice-row #sampleBtn").textContent).toBe("▶ Play sample");
+    });
+
+    test("fetches the sample for the chosen engine, voice and speed, and plays it", async () => {
+        await press();
+        expect(fetch).toHaveBeenCalledWith(`${API}/sample?engine=gtts&voice=en&speed=1`);
+        expect(audios).toHaveLength(1);
+        expect(audios[0].url).toBe("blob:sample");
+        expect(audios[0].play).toHaveBeenCalled();
+        expect($("#sampleBtn").textContent).toBe("■ Stop");
+        expect($("#sampleBtn").disabled).toBe(false);
+    });
+
+    test("uses the current voice and speed", async () => {
+        routes[`${API}/sample?engine=gtts&voice=es&speed=1.5`] = jest.fn(sampleResponse);
+        pickVoice("es");
+        $("#speed").value = "1.5";
+        await press();
+        expect(fetch).toHaveBeenCalledWith(`${API}/sample?engine=gtts&voice=es&speed=1.5`);
+    });
+
+    test("the button is disabled while the sample loads", async () => {
+        let release;
+        routes[`${API}/sample?engine=gtts&voice=en&speed=1`] = () => new Promise((r) => { release = r; });
+        $("#sampleBtn").click();
+        await flush();
+        expect($("#sampleBtn").disabled).toBe(true);
+        expect($("#sampleBtn").textContent).toBe("Loading sample…");
+        release(await sampleResponse());
+        await flush();
+        expect($("#sampleBtn").disabled).toBe(false);
+    });
+
+    test("pressing it again stops the sample", async () => {
+        await press();
+        await press();
+        expect(audios[0].pause).toHaveBeenCalled();
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:sample");
+        expect($("#sampleBtn").textContent).toBe("▶ Play sample");
+        expect(fetch.mock.calls.filter(([u]) => String(u).includes("/sample"))).toHaveLength(1);
+    });
+
+    test("it resets itself when the sample ends", async () => {
+        await press();
+        audios[0].listeners.ended();
+        expect($("#sampleBtn").textContent).toBe("▶ Play sample");
+        expect(URL.revokeObjectURL).toHaveBeenCalled();
+    });
+
+    test("changing the voice or engine stops a playing sample", async () => {
+        await press();
+        pickVoice("es");
+        expect(audios[0].pause).toHaveBeenCalled();
+        expect($("#sampleBtn").textContent).toBe("▶ Play sample");
+
+        routes[`${API}/sample?engine=gtts&voice=es&speed=1`] = jest.fn(sampleResponse);
+        await press();
+        await switchEngine("system");
+        expect(audios[1].pause).toHaveBeenCalled();
+    });
+
+    test("invalid settings are caught before asking the server", async () => {
+        Object.defineProperty($("#speed"), "value", { value: "9", configurable: true });   // jsdom clamps range inputs
+        fetch.mockClear();
+        await press();
+        expect(fetch).not.toHaveBeenCalled();
+        expect($("#alert").className).toContain("alert-error");
+        expect($("#alert").textContent).toContain("Speed must be a number between 0.5 and 2");
+    });
+
+    test("a server error is shown with its reason", async () => {
+        routes[`${API}/sample?engine=gtts&voice=en&speed=1`] = () => jsonResponse({ error: "Google TTS request failed" }, 502);
+        await press();
+        expect($("#alert").textContent).toBe("Google TTS request failed");
+        expect(audios).toHaveLength(0);
+        expect($("#sampleBtn").textContent).toBe("▶ Play sample");
+        expect($("#sampleBtn").disabled).toBe(false);
+    });
+
+    test("a non-JSON server error gets a generic message", async () => {
+        routes[`${API}/sample?engine=gtts&voice=en&speed=1`] = () =>
+            Promise.resolve({ ok: false, status: 500, json: () => Promise.reject(new Error("html")) });
+        await press();
+        expect($("#alert").textContent).toBe("Couldn't load a sample (HTTP 500)");
+    });
+
+    test("a blocked or failed playback is reported and the button recovers", async () => {
+        global.Audio = jest.fn(function () {
+            this.addEventListener = jest.fn();
+            this.pause = jest.fn();
+            this.play = jest.fn(() => Promise.reject(new Error("autoplay blocked")));
+        });
+        await press();
+        expect($("#alert").textContent).toBe("Couldn't play the sample: autoplay blocked");
+        expect($("#sampleBtn").textContent).toBe("▶ Play sample");
+        expect(URL.revokeObjectURL).toHaveBeenCalled();
+    });
+
+    test("an unreachable API is reported", async () => {
+        delete routes[`${API}/sample?engine=gtts&voice=en&speed=1`];
+        await press();
+        expect($("#alert").textContent).toContain("Couldn't play the sample");
+        expect($("#sampleBtn").disabled).toBe(false);
+    });
+});
+
 describe("progress maths", () => {
     test.each([
         [{ status: "processing", elapsed_seconds: 1 }, 5, "Reading document…"],

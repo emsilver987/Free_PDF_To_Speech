@@ -17,13 +17,15 @@ def stub_speech(monkeypatch):
     gate = threading.Event()   # clear it to hold a conversion "in progress"
     gate.set()
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
-        on_progress(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
+    def fake_synth(self, text, engine, voice, output_dir, on_progress=None, cancel_event=None,
+                   max_retries=None):
+        report = on_progress or (lambda **info: None)
+        report(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
         gate.wait(5)
         spoken.append((text, engine, voice))
         path = Path(output_dir) / f"speech_{len(spoken)}.mp3"
         path.write_bytes(b"ID3fake")
-        on_progress(chunks_done=1, chunks_total=1, chars_done=len(text), notice=None)
+        report(chunks_done=1, chunks_total=1, chars_done=len(text), notice=None)
         return str(path)
 
     monkeypatch.setattr(pipeline.TTSEngine, "synthesize", fake_synth)
@@ -56,7 +58,7 @@ def wait_done(client, job_id, timeout=5):
     deadline = time.time() + timeout
     while time.time() < deadline:
         job = client.get(f"/api/jobs/{job_id}").json
-        if job["status"] in ("completed", "failed"):
+        if job["status"] in ("completed", "failed", "cancelled"):
             return job
         time.sleep(0.02)
     raise AssertionError("job did not finish")
@@ -396,6 +398,153 @@ def test_unreadable_document_fails_the_job_not_the_request(client):
     [job] = upload(client, "blank.txt", b"   \n  ").json["jobs"]
     done = wait_done(client, job["job_id"])
     assert done["status"] == "failed" and "No readable text" in done["error"]
+
+
+# --- cancel / retry / delete -------------------------------------------------------------
+
+def finished_job(client, name="a.txt", data=b"hello", **form):
+    [job] = upload(client, name, data, **form).json["jobs"]
+    wait_done(client, job["job_id"])
+    return job["job_id"]
+
+
+def test_cancel_a_queued_job(client):
+    client.gate.clear()                           # the first job holds the worker
+    first = upload(client, "first.txt", b"first").json["jobs"][0]["job_id"]
+    second = upload(client, "second.txt", b"second").json["jobs"][0]["job_id"]
+
+    r = client.post(f"/api/jobs/{second}/cancel")
+    assert r.status_code == 200 and r.json["status"] == "cancelled"
+    client.gate.set()
+    assert wait_done(client, first)["status"] == "completed"
+    assert wait_done(client, second)["status"] == "cancelled"      # the worker skipped it
+    assert [t for t, *_ in client.spoken] == ["first"]
+
+
+def test_cancel_a_running_job_stops_it(client, monkeypatch):
+    started = threading.Event()
+
+    def slow(self, text, engine, voice, output_dir, on_progress=None, cancel_event=None, max_retries=None):
+        started.set()
+        assert cancel_event.wait(5), "cancel was never signalled"
+        from backend.converters.cancellation import JobCancelled
+        raise JobCancelled()
+
+    monkeypatch.setattr(pipeline.TTSEngine, "synthesize", slow)
+    [job] = upload(client).json["jobs"]
+    assert started.wait(5)
+
+    r = client.post(f"/api/jobs/{job['job_id']}/cancel")
+    assert r.status_code == 200
+    final = wait_done(client, job["job_id"])
+    assert final["status"] == "cancelled" and final["cancel_requested"] is False
+    assert client.get(f"/api/download/{job['job_id']}").status_code == 400
+
+
+def test_cannot_cancel_a_finished_job(client):
+    job_id = finished_job(client)
+    r = client.post(f"/api/jobs/{job_id}/cancel")
+    assert r.status_code == 409 and "completed" in r.json["error"]
+
+
+def test_retry_a_failed_job_runs_it_again(client, monkeypatch):
+    calls = []
+    real = pipeline.AudioProcessor.process_audio
+
+    def flaky(self, path, speed):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("encoder crashed")
+        return real(self, path, speed)
+
+    monkeypatch.setattr(pipeline.AudioProcessor, "process_audio", flaky)
+    [job] = upload(client).json["jobs"]
+    assert wait_done(client, job["job_id"])["status"] == "failed"
+
+    r = client.post(f"/api/jobs/{job['job_id']}/retry")
+    assert r.status_code == 202 and r.json["status"] == "queued" and r.json["error"] is None
+    done = wait_done(client, job["job_id"])
+    assert done["status"] == "completed" and done["retries"] == 1
+    assert len(client.get("/api/jobs").json["jobs"]) == 1          # same job, not a new one
+
+
+def test_cannot_retry_a_job_that_did_not_fail(client):
+    job_id = finished_job(client)
+    r = client.post(f"/api/jobs/{job_id}/retry")
+    assert r.status_code == 409 and "failed or cancelled" in r.json["error"]
+
+
+def test_delete_removes_the_job_folder_and_allows_converting_again(client):
+    job_id = finished_job(client, data=b"same")
+    folder = client.settings.jobs_dir / job_id
+    assert folder.is_dir()
+
+    r = client.delete(f"/api/jobs/{job_id}")
+    assert r.status_code == 200 and r.json == {"deleted": job_id}
+    assert not folder.exists()
+    assert client.get(f"/api/jobs/{job_id}").status_code == 404
+    assert client.get(f"/api/download/{job_id}").status_code == 404
+    again = upload(client, data=b"same")                           # no longer a duplicate
+    assert again.status_code == 202 and again.json["jobs"][0]["duplicate"] is False
+
+
+def test_cannot_delete_a_running_job(client):
+    client.gate.clear()
+    [job] = upload(client).json["jobs"]
+    r = client.delete(f"/api/jobs/{job['job_id']}")
+    assert r.status_code == 409 and "Cancel the job" in r.json["error"]
+    assert (client.settings.jobs_dir / job["job_id"]).is_dir()
+
+
+@pytest.mark.parametrize("method, path", [("post", "cancel"), ("post", "retry"), ("delete", "")])
+def test_job_actions_on_an_unknown_job_are_404(client, method, path):
+    url = f"/api/jobs/nope/{path}".rstrip("/")
+    assert getattr(client, method)(url).status_code == 404
+
+
+# --- sample ----------------------------------------------------------------------------------
+
+def test_sample_returns_audio_for_the_chosen_voice(client):
+    r = client.get("/api/sample?engine=gtts&voice=es&speed=1.0")
+    assert r.status_code == 200 and r.mimetype in ("audio/mpeg", "audio/wav") and len(r.data) > 0
+    assert client.spoken[-1] == ("Esta es una muestra de la voz seleccionada.", "gtts", "es")
+
+
+def test_sample_uses_defaults_and_is_cached(client):
+    client.get("/api/sample")
+    client.get("/api/sample?engine=gtts&voice=default&speed=1.0")      # same sample, other spelling
+    assert len(client.spoken) == 1
+    client.get("/api/sample?speed=1.5")                                # different speed: new sample
+    assert len(client.spoken) == 2
+
+
+def test_the_sample_cache_is_bounded(client, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_CACHED_SAMPLES", 2)
+    for speed in ("0.6", "0.7", "0.8"):
+        client.get(f"/api/sample?speed={speed}")
+    assert len(client.application.extensions["samples"]) == 2
+
+
+@pytest.mark.parametrize("query, fragment", [
+    ("speed=abc", "Speed must be a number"),
+    ("speed=9", "Speed must be a number"),
+    ("engine=nope", "Unknown engine"),
+    ("engine=gtts&voice=xx", "not available"),
+])
+def test_sample_validates_like_convert(client, query, fragment):
+    r = client.get(f"/api/sample?{query}")
+    assert r.status_code == 400 and fragment in r.json["error"]
+
+
+def test_sample_reports_a_speech_failure_as_502(client, monkeypatch):
+    from backend.converters.tts_engine import TTSError
+
+    def boom(self, *args, **kwargs):
+        raise TTSError("Google TTS request failed")
+
+    monkeypatch.setattr(pipeline.TTSEngine, "synthesize", boom)
+    r = client.get("/api/sample")
+    assert r.status_code == 502 and "request failed" in r.json["error"]
 
 
 # --- run.py -----------------------------------------------------------------------------

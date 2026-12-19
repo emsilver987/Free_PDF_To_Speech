@@ -6,16 +6,17 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from flask import Blueprint, Flask, current_app, jsonify, request, send_file
+from flask import Blueprint, Flask, Response, current_app, jsonify, request, send_file
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
 from .config import Settings
 from .converters.document_processor import SUPPORTED_EXTENSIONS, DocumentProcessor
-from .converters.tts_engine import TTSEngine
+from .converters.pipeline import make_sample
+from .converters.tts_engine import TTSEngine, TTSError
 from .logging_config import configure_logging
-from .tasks.job_queue import JobQueue
+from .tasks.job_queue import InvalidJobState, JobQueue
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ def create_app(settings=None):
     app.extensions["settings"] = settings
     app.extensions["tts"] = TTSEngine(settings)
     app.extensions["job_queue"] = JobQueue(settings.jobs_dir, settings)
+    app.extensions["samples"] = {}   # (engine, voice, speed) -> (audio bytes, suffix), newest last
 
     app.register_blueprint(api)
     app.add_url_rule("/", "index", index)
@@ -86,6 +88,16 @@ def validation_error(error):
     return jsonify({"error": str(error)}), 400
 
 
+@api.errorhandler(InvalidJobState)
+def invalid_job_state(error):
+    return jsonify({"error": str(error)}), 409
+
+
+@api.errorhandler(TTSError)
+def speech_failed(error):
+    return jsonify({"error": str(error)}), 502
+
+
 # --- info endpoints -------------------------------------------------------------------
 
 def index():
@@ -106,6 +118,10 @@ def index():
             "convert": "POST /api/convert",
             "jobs": "GET /api/jobs",
             "job_status": "GET /api/jobs/<job_id>",
+            "cancel": "POST /api/jobs/<job_id>/cancel",
+            "retry": "POST /api/jobs/<job_id>/retry",
+            "delete": "DELETE /api/jobs/<job_id>",
+            "sample": "GET /api/sample?engine=&voice=&speed=",
             "download": "GET /api/download/<job_id>",
         },
     })
@@ -270,6 +286,58 @@ def get_job_status(job_id):
         return jsonify(_jobs().get_job_status(job_id))
     except KeyError:
         return jsonify({"error": "Job not found"}), 404
+
+
+def _job_action(action, job_id):
+    """Run a JobQueue action (cancel/retry), turning an unknown job into 404"""
+    try:
+        return action(job_id)
+    except KeyError:
+        return None
+
+
+@api.route("/jobs/<job_id>/cancel", methods=["POST"])
+def cancel_job(job_id):
+    """Stop a queued job at once, or ask a running one to stop before its next chunk"""
+    job = _job_action(_jobs().cancel_job, job_id)
+    return (jsonify(job), 200) if job else (jsonify({"error": "Job not found"}), 404)
+
+
+@api.route("/jobs/<job_id>/retry", methods=["POST"])
+def retry_job(job_id):
+    """Run a failed or cancelled job again, in place"""
+    job = _job_action(_jobs().retry_job, job_id)
+    return (jsonify(job), 202) if job else (jsonify({"error": "Job not found"}), 404)
+
+
+@api.route("/jobs/<job_id>", methods=["DELETE"])
+def delete_job(job_id):
+    """Delete a finished job with its document and audio (cancel running jobs first)"""
+    try:
+        _jobs().delete_job(job_id)
+    except KeyError:
+        return jsonify({"error": "Job not found"}), 404
+    return jsonify({"deleted": job_id})
+
+
+MAX_CACHED_SAMPLES = 32
+
+
+@api.route("/sample", methods=["GET"])
+def sample():
+    """A few seconds of speech to preview an engine, voice and speed (same validation as /convert)"""
+    engine = parse_engine(request.args)
+    voice = parse_voice(request.args, engine)
+    speed = parse_speed(request.args)
+
+    cache = current_app.extensions["samples"]
+    key = (engine, voice or "default", round(speed, 2))
+    if key not in cache:
+        cache[key] = make_sample(_settings(), engine, voice, speed)
+        while len(cache) > MAX_CACHED_SAMPLES:
+            cache.pop(next(iter(cache)))        # drop the oldest
+    audio, suffix = cache[key]
+    return Response(audio, mimetype="audio/mpeg" if suffix == ".mp3" else "audio/wav")
 
 
 @api.route("/download/<job_id>", methods=["GET"])

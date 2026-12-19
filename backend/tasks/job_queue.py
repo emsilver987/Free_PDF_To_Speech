@@ -36,11 +36,16 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 
+from ..converters.cancellation import JobCancelled
 from ..converters.pipeline import STAGE_FINISHING, STAGE_SYNTHESIZING, convert_document
 
 logger = logging.getLogger(__name__)
 
 JOB_FILE = "job.json"
+
+
+class InvalidJobState(Exception):
+    """The requested action isn't possible in the job's current state (e.g. deleting a running job)"""
 
 
 class JobStatus(str, Enum):
@@ -50,6 +55,7 @@ class JobStatus(str, Enum):
     PROCESSING = "processing"  # the worker is converting it
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"    # stopped by the user
 
     @staticmethod
     def is_active(status):
@@ -105,6 +111,7 @@ class JobQueue:
         self._lock = threading.RLock()
         self._jobs = {}
         self._fingerprints = {}
+        self._cancel_events = {}    # job_id -> Event, for the job the worker is running
         self._load_index()
         if resume:
             self.resume_pending()
@@ -200,6 +207,65 @@ class JobQueue:
         if job.get("status") == JobStatus.PROCESSING.value and job.get("started_at"):
             job["elapsed_seconds"] = round(_seconds_since(job["started_at"]), 1)
         return job
+
+    # --- cancel, retry, delete ------------------------------------------------------
+
+    def cancel_job(self, job_id):
+        """Stop a queued or running job.
+
+        A queued job is cancelled at once. A running job is asked to stop: it halts
+        before its next chunk (or the end of the current retry wait), so `cancel_requested`
+        is set until then. InvalidJobState for a job that has already finished.
+        """
+        with self._lock:
+            job = self.get_job(job_id)
+            if job["status"] == JobStatus.QUEUED.value:
+                self.update_job(job_id, {"status": JobStatus.CANCELLED.value,
+                                         "completed_at": _now().isoformat(), "notice": None})
+            elif job["status"] == JobStatus.PROCESSING.value:
+                event = self._cancel_events.get(job_id)
+                if event is not None:
+                    event.set()
+                self.update_job(job_id, {"cancel_requested": True})
+            else:
+                raise InvalidJobState(f"Only queued or running jobs can be cancelled (this one is {job['status']})")
+            logger.info("Cancel requested for job %s (%s)", job_id, job["status"])
+            return self.get_job_status(job_id)
+
+    def retry_job(self, job_id):
+        """Run a failed or cancelled job again, in place (same folder, same settings)"""
+        with self._lock:
+            job = self.get_job(job_id)
+            if job["status"] not in (JobStatus.FAILED.value, JobStatus.CANCELLED.value):
+                raise InvalidJobState(f"Only failed or cancelled jobs can be retried (this one is {job['status']})")
+            other = self.find_by_fingerprint(job.get("fingerprint"))
+            if other and other["job_id"] != job_id:
+                raise InvalidJobState(
+                    f"{job['filename']} was submitted again and is already "
+                    f"{'being converted' if JobStatus.is_active(other['status']) else 'converted'}; "
+                    "use that job instead.")
+            job.update({"status": JobStatus.QUEUED.value, "stage": None, "error": None,
+                        "started_at": None, "completed_at": None, "estimated_seconds": None,
+                        "chunks_done": None, "chunks_total": None, "notice": None,
+                        "output_file": None, "cancel_requested": False, "resumed": False,
+                        "retries": job.get("retries", 0) + 1})
+            self.enqueue(job)
+            return self.get_job_status(job_id)
+
+    def delete_job(self, job_id):
+        """Remove a finished job: its record, its folder, the document and the audio"""
+        with self._lock:
+            job = self.get_job(job_id)
+            if JobStatus.is_active(job["status"]):
+                raise InvalidJobState("Cancel the job before deleting it")
+            shutil.rmtree(self.job_dir(job_id), ignore_errors=True)
+            del self._jobs[job_id]
+            fingerprint = job.get("fingerprint")
+            if fingerprint in self._fingerprints:
+                self._fingerprints[fingerprint].remove(job_id)
+                if not self._fingerprints[fingerprint]:
+                    del self._fingerprints[fingerprint]
+            logger.info("Deleted job %s (%s)", job_id, job.get("filename"))
 
     # --- submitting files ---------------------------------------------------------
 
@@ -332,14 +398,21 @@ class JobQueue:
         """Convert a saved job, recording stage, progress, estimate and outcome as it goes.
 
         The audio is written into the job's folder and named after the document.
-        Returns the output path; re-raises conversion errors after recording them.
+        Returns the output path (None if the job was cancelled); re-raises conversion
+        errors after recording them.
         """
-        job_data = self.get_job(job_id)
         folder = self.job_dir(job_id)
         started_at = _now()
-        self.update_job(job_id, {"status": JobStatus.PROCESSING.value, "stage": None, "error": None,
-                                 "started_at": started_at.isoformat(), "notice": None,
-                                 "chunks_done": None, "chunks_total": None})
+        cancel_event = threading.Event()
+        with self._lock:
+            job_data = self.get_job(job_id)
+            if job_data["status"] == JobStatus.CANCELLED.value:
+                logger.info("Skipping job %s: it was cancelled while waiting", job_id)
+                return None
+            self.update_job(job_id, {"status": JobStatus.PROCESSING.value, "stage": None, "error": None,
+                                     "started_at": started_at.isoformat(), "notice": None,
+                                     "chunks_done": None, "chunks_total": None, "cancel_requested": False})
+            self._cancel_events[job_id] = cancel_event
         timings = {}
 
         def on_progress(stage, text_chars=None, chunks_done=None, chunks_total=None,
@@ -376,18 +449,31 @@ class JobQueue:
                 output_dir=folder,
                 settings=self.settings,
                 on_progress=on_progress,
+                cancel_event=cancel_event,
             ))
             final_path = folder / f"{Path(job_data['source_file']).stem}{audio.suffix}"
             if audio.resolve() != final_path.resolve():
                 shutil.move(str(audio), str(final_path))
+        except JobCancelled:
+            self.update_job(job_id, {
+                "status": JobStatus.CANCELLED.value,
+                "completed_at": _now().isoformat(),
+                "stage": None, "notice": None, "cancel_requested": False,
+            })
+            logger.info("Job %s cancelled", job_id)
+            return None
         except Exception as e:
             self.update_job(job_id, {
                 "status": JobStatus.FAILED.value,
                 "completed_at": _now().isoformat(),
                 "error": str(e),
                 "notice": None,
+                "cancel_requested": False,
             })
             raise
+        finally:
+            with self._lock:
+                self._cancel_events.pop(job_id, None)
 
         finished = _now()
         updates = {
@@ -396,6 +482,7 @@ class JobQueue:
             "duration_seconds": round((finished - started_at).total_seconds(), 1),
             "output_file": final_path.name,
             "notice": None,
+            "cancel_requested": False,
         }
         if "synthesis_started" in timings:
             # Feeds chars_per_second() so later estimates match this machine. Only the

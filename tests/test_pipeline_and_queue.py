@@ -17,7 +17,7 @@ from backend.tasks.job_queue import JobQueue
 def fake_engines(monkeypatch):
     calls = {}
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, cancel_event=None):
         calls["synth"] = (text, engine, voice, output_dir)
         on_progress(chunks_done=0, chunks_total=1, chars_done=0, notice=None)
         on_progress(chunks_done=1, chunks_total=1, chars_done=len(text), notice=None)
@@ -67,7 +67,7 @@ def test_convert_document_keeps_audio_when_unprocessed(tmp_path, settings, monke
     src.write_text("Hi")
     raw = tmp_path / "speech.mp3"
 
-    def fake_synth(self, text, engine, voice, output_dir, on_progress):
+    def fake_synth(self, text, engine, voice, output_dir, on_progress, cancel_event=None):
         raw.write_bytes(b"raw")
         return str(raw)
 
@@ -77,13 +77,50 @@ def test_convert_document_keeps_audio_when_unprocessed(tmp_path, settings, monke
     assert raw.exists()
 
 
+def test_a_cancel_during_synthesis_stops_the_conversion(tmp_path, settings, monkeypatch):
+    import threading
+
+    from backend.converters.cancellation import JobCancelled
+
+    cancel = threading.Event()
+    src = tmp_path / "doc.txt"
+    src.write_text("Hello")
+    raw = tmp_path / "speech_raw.mp3"
+
+    def synth_then_cancel(self, text, engine, voice, output_dir, on_progress, cancel_event=None):
+        raw.write_bytes(b"raw")
+        cancel.set()                      # cancelled while the last chunk was finishing
+        return str(raw)
+
+    monkeypatch.setattr(pipeline.TTSEngine, "synthesize", synth_then_cancel)
+    with pytest.raises(JobCancelled):
+        pipeline.convert_document(src, "gtts", None, 1.0, tmp_path, settings, cancel_event=cancel)
+    assert not raw.exists()               # the half-finished audio is discarded
+
+
+def test_make_sample_returns_audio_bytes_and_suffix(settings, monkeypatch):
+    seen = {}
+
+    def synth(self, text, engine, voice, output_dir, max_retries=None, **kwargs):
+        seen.update(text=text, engine=engine, voice=voice, max_retries=max_retries)
+        path = Path(output_dir) / "speech.mp3"
+        path.write_bytes(b"sample-audio")
+        return str(path)
+
+    monkeypatch.setattr(pipeline.TTSEngine, "synthesize", synth)
+    monkeypatch.setattr(pipeline.AudioProcessor, "process_audio", lambda self, path, speed: path)
+    audio, suffix = pipeline.make_sample(settings, "gtts", "es", 1.0)
+    assert (audio, suffix) == (b"sample-audio", ".mp3")
+    assert seen["text"].startswith("Esta es") and seen["max_retries"] == 1
+
+
 # --- job queue --------------------------------------------------------------------
 
 def wait_for(queue, job_id, timeout=5):
     deadline = time.time() + timeout
     while time.time() < deadline:
         job = queue.get_job(job_id)
-        if job["status"] in ("completed", "failed"):
+        if job["status"] in ("completed", "failed", "cancelled"):
             return job
         time.sleep(0.02)
     raise AssertionError(f"job {job_id} did not finish")
@@ -106,7 +143,7 @@ def fake_convert(monkeypatch):
     """Stand-in for convert_document that reports stages and writes an mp3"""
     seen = {}
 
-    def _convert(file_path, engine, voice, speed, output_dir, settings, on_progress):
+    def _convert(file_path, engine, voice, speed, output_dir, settings, on_progress, cancel_event=None):
         seen.update(file_path=Path(file_path), engine=engine, speed=speed, output_dir=Path(output_dir))
         on_progress("extracting")
         on_progress("synthesizing", text_chars=500, chunks_done=0, chunks_total=2, chars_done=0)
@@ -171,7 +208,7 @@ def test_progress_estimate_uses_the_measured_speed_of_this_document(tmp_path, se
     monkeypatch.setattr(jq_module, "_now", lambda: clock[0])
     seen = []
 
-    def convert(file_path, engine, voice, speed, output_dir, settings, on_progress):
+    def convert(file_path, engine, voice, speed, output_dir, settings, on_progress, cancel_event=None):
         from datetime import timedelta
         on_progress("extracting")
         on_progress("synthesizing", text_chars=1000, chunks_done=0, chunks_total=4, chars_done=0)
@@ -219,7 +256,7 @@ def test_worker_survives_unknown_jobs(tmp_path, settings, fake_convert):
 def test_jobs_run_one_at_a_time_in_submission_order(tmp_path, settings, monkeypatch):
     running, order, overlap = [], [], []
 
-    def convert(file_path, engine, voice, speed, output_dir, settings, on_progress):
+    def convert(file_path, engine, voice, speed, output_dir, settings, on_progress, cancel_event=None):
         running.append(1)
         overlap.append(len(running))
         order.append(Path(file_path).parent.name)
@@ -490,7 +527,7 @@ def test_job_json_is_valid_after_repeated_updates(tmp_path, settings):
 
 
 def test_learned_speed_excludes_audio_finishing_time(tmp_path, settings, monkeypatch):
-    def slow_finish(file_path, engine, voice, speed, output_dir, settings, on_progress):
+    def slow_finish(file_path, engine, voice, speed, output_dir, settings, on_progress, cancel_event=None):
         on_progress("extracting")
         on_progress("synthesizing", text_chars=100, chunks_done=0, chunks_total=1, chars_done=0)
         time.sleep(0.05)                 # synthesis
@@ -507,3 +544,129 @@ def test_learned_speed_excludes_audio_finishing_time(tmp_path, settings, monkeyp
     job = q.get_job("j")
     assert job["synthesis_seconds"] < 0.25      # finishing time not counted
     assert job["duration_seconds"] >= 0.3
+
+
+# --- cancel, retry, delete ---------------------------------------------------------------
+
+def test_cancelling_a_queued_job_is_immediate_and_the_worker_skips_it(idle_queue):
+    job_id = submit(idle_queue)["job_id"]
+    job = idle_queue.cancel_job(job_id)
+    assert job["status"] == "cancelled" and job["completed_at"]
+    assert idle_queue.run_job(job_id) is None             # what the worker does with it
+    assert idle_queue.get_job(job_id)["status"] == "cancelled"
+
+
+def test_a_cancelled_job_is_not_a_duplicate_so_the_file_can_be_resubmitted(idle_queue):
+    first = submit(idle_queue)["job_id"]
+    idle_queue.cancel_job(first)
+    again = submit(idle_queue)
+    assert again["duplicate"] is False and again["job_id"] != first
+
+
+def test_cancelling_a_running_job_signals_it_and_ends_cancelled(tmp_path, settings, monkeypatch):
+    from backend.converters.cancellation import JobCancelled
+
+    started = threading.Event()
+    states = {}
+
+    def convert(file_path, engine, voice, speed, output_dir, settings, on_progress, cancel_event=None):
+        on_progress("extracting")
+        started.set()
+        assert cancel_event.wait(5)
+        raise JobCancelled()
+
+    monkeypatch.setattr(jq_module, "convert_document", convert)
+    q = JobQueue(tmp_path / "jobs", settings, resume=False)
+    q.enqueue(make_job(q, "j"))
+    assert started.wait(5)
+
+    states["requested"] = q.cancel_job("j")
+    deadline = time.time() + 5
+    while (q.get_job("j")["status"] == "processing" or q._cancel_events) and time.time() < deadline:
+        time.sleep(0.02)
+
+    assert states["requested"]["cancel_requested"] is True and states["requested"]["status"] == "processing"
+    job = q.get_job("j")
+    assert job["status"] == "cancelled" and job["cancel_requested"] is False and job["completed_at"]
+    assert q._cancel_events == {}
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_only_active_jobs_can_be_cancelled(idle_queue, status):
+    job_id = submit(idle_queue)["job_id"]
+    idle_queue.update_job(job_id, {"status": status})
+    with pytest.raises(jq_module.InvalidJobState, match=status):
+        idle_queue.cancel_job(job_id)
+
+
+def test_cancel_retry_delete_unknown_job(idle_queue):
+    for action in (idle_queue.cancel_job, idle_queue.retry_job, idle_queue.delete_job):
+        with pytest.raises(KeyError):
+            action("nope")
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_retry_requeues_the_same_job_with_a_clean_slate(idle_queue, status):
+    job_id = submit(idle_queue)["job_id"]
+    idle_queue.queue.get_nowait()
+    idle_queue.update_job(job_id, {"status": status, "error": "boom", "stage": "synthesizing",
+                                   "chunks_done": 3, "chunks_total": 9, "notice": "x",
+                                   "estimated_seconds": 50, "completed_at": "2026-01-01T00:00:00"})
+    job = idle_queue.retry_job(job_id)
+    assert job["status"] == "queued" and job["retries"] == 1
+    assert all(job[k] is None for k in ("error", "stage", "chunks_done", "chunks_total", "notice",
+                                        "estimated_seconds", "completed_at", "output_file"))
+    assert idle_queue.queue.get_nowait() == job_id
+    idle_queue.update_job(job_id, {"status": "failed"})
+    assert idle_queue.retry_job(job_id)["retries"] == 2
+
+
+@pytest.mark.parametrize("status", ["queued", "processing", "completed"])
+def test_only_failed_or_cancelled_jobs_can_be_retried(idle_queue, status):
+    job_id = submit(idle_queue)["job_id"]
+    idle_queue.update_job(job_id, {"status": status})
+    with pytest.raises(jq_module.InvalidJobState, match="failed or cancelled"):
+        idle_queue.retry_job(job_id)
+
+
+def test_retry_is_refused_when_the_same_conversion_exists_elsewhere(idle_queue):
+    old = submit(idle_queue)["job_id"]
+    idle_queue.update_job(old, {"status": "failed"})
+    newer = submit(idle_queue)["job_id"]                  # resubmitted after the failure
+    idle_queue.update_job(old, {"status": "failed"})
+    with pytest.raises(jq_module.InvalidJobState, match="already being converted"):
+        idle_queue.retry_job(old)
+    assert idle_queue.get_job(newer)["status"] == "queued"
+
+
+def test_delete_removes_folder_index_and_fingerprint(idle_queue):
+    job_id = submit(idle_queue)["job_id"]
+    idle_queue.update_job(job_id, {"status": "failed"})
+    folder = idle_queue.job_dir(job_id)
+    fingerprint = idle_queue.get_job(job_id)["fingerprint"]
+
+    idle_queue.delete_job(job_id)
+    assert not folder.exists()
+    with pytest.raises(KeyError):
+        idle_queue.get_job(job_id)
+    assert fingerprint not in idle_queue._fingerprints
+    assert idle_queue.list_jobs() == []
+
+
+def test_delete_keeps_other_jobs_with_the_same_fingerprint_indexed(idle_queue):
+    first = submit(idle_queue)["job_id"]
+    idle_queue.update_job(first, {"status": "failed"})
+    second = submit(idle_queue)["job_id"]
+    idle_queue.update_job(second, {"status": "failed"})
+    idle_queue.delete_job(first)
+    assert [j["job_id"] for j in idle_queue.list_jobs()] == [second]
+    assert idle_queue._fingerprints[idle_queue.get_job(second)["fingerprint"]] == [second]
+
+
+@pytest.mark.parametrize("status", ["queued", "processing"])
+def test_active_jobs_cannot_be_deleted(idle_queue, status):
+    job_id = submit(idle_queue)["job_id"]
+    idle_queue.update_job(job_id, {"status": status})
+    with pytest.raises(jq_module.InvalidJobState, match="Cancel the job"):
+        idle_queue.delete_job(job_id)
+    assert idle_queue.job_dir(job_id).is_dir()

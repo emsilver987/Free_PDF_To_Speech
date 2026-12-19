@@ -281,6 +281,42 @@
             color: #721c24;
         }
 
+        .status-cancelled {
+            background: #e2e3e5;
+            color: #383d41;
+        }
+
+        .voice-row {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+        }
+
+        .voice-row select {
+            flex: 1;
+        }
+
+        .voice-row button {
+            white-space: nowrap;
+        }
+
+        .btn-danger {
+            background: #fff;
+            color: #c0392b;
+            border: 1px solid #e0b4af;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .btn-danger:hover:not(:disabled) {
+            background: #fdecea;
+        }
+
+        .btn-danger:disabled {
+            opacity: 0.6;
+            cursor: default;
+        }
+
         .job-meta {
             font-size: 12px;
             color: #999;
@@ -419,7 +455,10 @@
 
                 <div class="form-group">
                     <label for="voice">Voice</label>
-                    <select id="voice"></select>
+                    <div class="voice-row">
+                        <select id="voice"></select>
+                        <button type="button" class="btn-secondary btn-small" id="sampleBtn">▶ Play sample</button>
+                    </div>
                 </div>
 
                 <div class="form-group">

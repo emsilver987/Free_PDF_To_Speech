@@ -14,6 +14,8 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 - Tells you to wait if you submit a file that is already converting, and reuses the audio
   of a file that was already converted (nothing is processed twice)
 - Jobs (and their audio) persist between sessions
+- **Cancel, retry and delete** buttons on each job
+- **Play sample**: hear the chosen engine, voice and speed before converting
 - One-click audio download
 
 ### 🔌 REST API
@@ -21,6 +23,7 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 - A single background worker processes jobs one at a time, in order; unfinished jobs resume after a restart
 - Input validation (speed range, engine, voice, file type, empty files) before anything is queued
 - Duplicate detection against the jobs folder (same content + engine + voice + speed)
+- Cancel, retry and delete a job; a voice sample endpoint
 - Voice listing by engine, job status polling, direct audio downloads
 - JSON responses throughout
 
@@ -207,6 +210,18 @@ steps above in two Command Prompt/PowerShell windows (with the venv activated, s
    conversion takes minutes and the upload request returns immediately
 5. **Download**: Get your audio file when ready
 
+Before converting, **▶ Play sample** (next to the voice list) speaks a short sentence with the
+selected engine, voice and speed. On the Jobs tab each job has the buttons that fit its state:
+
+| Job is | Buttons |
+|--------|---------|
+| Queued or converting | **Cancel**: a queued job stops at once; a running one stops after its current part (a few seconds) |
+| Completed | **Download**, **Delete** |
+| Failed or cancelled | **Retry** (runs the same job again), **Delete** |
+
+**Delete** (after a confirmation) removes the job's folder: the document and the audio. A job
+that's still running has to be cancelled first.
+
 **Submitting the same file twice:** if a file with the same content and settings is already
 queued or converting, the UI tells you to wait for it to finish and nothing new is queued.
 If it was already converted, nothing is processed again — download the existing audio
@@ -307,6 +322,7 @@ Never bypass the hook (`--no-verify`): fix the failing test or coverage drop ins
 │   │   ├── pdf_processor.py        # PDF/ebook extraction + OCR
 │   │   ├── chunking.py             # Splits text at natural boundaries
 │   │   ├── backoff.py              # Exponential-backoff retries
+│   │   ├── cancellation.py         # JobCancelled, raised when a job is cancelled
 │   │   ├── tts_engine.py           # Engines (Google, system) + chunked synthesis
 │   │   ├── audio_processor.py      # Joins parts; speed, volume, MP3 export
 │   │   └── pipeline.py             # Extract → chunk → speak → post-process
