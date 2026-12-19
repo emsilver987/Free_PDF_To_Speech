@@ -1,8 +1,8 @@
-# PDF-to-Speech API Documentation
+# Document-to-Speech API
 
-## Overview
-
-REST API for converting PDFs to audio with configurable TTS engines, batch processing, and async job management.
+The web UI is the normal way to use this program; this page documents the REST API behind
+it. Every conversion is queued and processed by a single background worker, one job at a
+time, in the order submitted.
 
 ## Base URL
 
@@ -10,232 +10,191 @@ REST API for converting PDFs to audio with configurable TTS engines, batch proce
 http://localhost:5000/api
 ```
 
+The port comes from `BACKEND_PORT` in `.env` (`start.sh` picks the next free port if it is taken).
+
+## Why clients poll
+
+Converting a long document takes minutes: text is read, split into chunks, each chunk is
+sent to the TTS engine (and retried when it is rate limited), and the audio is joined and
+post-processed. An HTTP request can't be held open that long, so `POST /api/convert`
+answers immediately with a job id and the client asks `GET /api/jobs` every couple of
+seconds for `status`, `stage`, `chunks_done`/`chunks_total` and the time estimate until
+the job is `completed`. Jobs live on disk, so they also survive a server restart.
+
 ## Endpoints
 
-### Health Check
-```
-GET /api/health
-```
-Returns: `{ "status": "healthy", "timestamp": "2026-03-17T21:00:00.000Z" }`
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/health` | Server status, whether ffmpeg/tesseract are installed, supported formats |
+| GET | `/api/options` | Everything the UI needs to build its form: engines, speed limits, upload limit, formats |
+| GET | `/api/voices?engine=` | Voices of a TTS engine |
+| POST | `/api/convert` | Queue one or more documents for conversion |
+| GET | `/api/jobs` | Every job on disk, newest first (includes earlier sessions) |
+| GET | `/api/jobs/<job_id>` | One job's status and progress |
+| GET | `/api/download/<job_id>` | The finished audio file |
+
+`GET /` returns the health payload plus a link to the web UI.
 
 ---
 
-### List Available Voices
-```
-GET /api/voices?engine=gtts
+### GET /api/options
+
+```json
+{
+  "engines": [
+    { "id": "gtts", "label": "Google TTS (Online, High Quality)" },
+    { "id": "system", "label": "System TTS (Offline, Fast)" }
+  ],
+  "default_engine": "gtts",
+  "speed": { "min": 0.5, "max": 2.0, "step": 0.1, "default": 1.0 },
+  "max_upload_mb": 100,
+  "supported_formats": ["docx", "epub", "pdf", "txt", "..."]
+}
 ```
 
-**Query Parameters:**
-- `engine` (optional): TTS engine - `gtts`, `system` (default: `gtts`)
+The limits come from `.env` (`SPEED_MIN`, `SPEED_MAX`, `DEFAULT_SPEED`, `MAX_UPLOAD_MB`,
+`DEFAULT_ENGINE`). The UI reads this once at start-up and validates input against it before uploading.
 
-**Response:**
+### GET /api/voices?engine=gtts
+
+`engine` is optional (default: `DEFAULT_ENGINE`). An unknown engine returns `400`.
+
 ```json
 {
   "engine": "gtts",
   "voices": [
-    { "id": "en", "name": "English (Google TTS)", "lang": "en" },
+    { "id": "en", "name": "English (Google TTS)", "lang": "en", "default": true },
     { "id": "es", "name": "Spanish", "lang": "es" }
   ]
 }
 ```
 
----
+### POST /api/convert
 
-### Single File Conversion
-```
-POST /api/convert
-Content-Type: multipart/form-data
-```
+`multipart/form-data`:
 
-**Form Parameters:**
-- `file` (required): PDF file
-- `engine` (optional): TTS engine - `gtts` or `system` (default: `gtts`)
-- `voice` (optional): Voice ID/language code (default: `en`)
-- `speed` (optional): Speech speed 0.5-2.0 (default: `1.0`)
-- `async` (optional): Process asynchronously - `true` or `false` (default: `false`)
+| Field | Required | Description |
+|-------|----------|-------------|
+| `files` | yes | One or more documents (repeat the field for several) |
+| `engine` | no | Engine id from `/api/options` (default: `DEFAULT_ENGINE`) |
+| `voice` | no | Voice id from `/api/voices` for that engine; empty or `default` = the engine's default |
+| `speed` | no | A number within the `speed` limits from `/api/options` (default: `DEFAULT_SPEED`) |
 
-**Response (Synchronous):**
+Validation happens before anything is queued: **if any file or parameter is invalid,
+nothing is queued** and the response is `400` with `{"error": "..."}`. Rejected: no files,
+an unsupported file type, an empty file, a non-numeric / `nan` / `inf` / out-of-range
+speed, an unknown engine, a voice the engine doesn't have. An upload over `MAX_UPLOAD_MB`
+(whole request) returns `413`.
+
+**Duplicates are not processed twice.** Before queuing, the jobs folder is checked for the
+same file *content* converted with the same engine, voice and speed:
+
+| Outcome | Meaning |
+|---------|---------|
+| `queued` | A new job was created |
+| `already_in_progress` | The same conversion is queued or running. Nothing new was queued; the client should tell the user to wait for it to finish before submitting again |
+| `already_completed` | The same conversion already finished and its audio is still on disk. Nothing was processed again; download it with the returned `job_id` |
+
+A previous *failed* job doesn't count: submitting again retries it. Changing the engine,
+voice or speed is a different conversion and is queued.
+
+**Response** — `202` if at least one job was queued, otherwise `200`:
+
 ```json
 {
-  "job_id": "uuid-here",
-  "status": "completed",
-  "output_file": "/path/to/output.mp3",
-  "download_url": "/api/download/uuid-here"
+  "jobs": [
+    { "filename": "report.pdf", "job_id": "uuid-1", "outcome": "queued",
+      "message": "report.pdf was added to the queue." },
+    { "filename": "notes.md", "job_id": "uuid-2", "outcome": "already_in_progress",
+      "message": "notes.md is already being converted with these settings. Please wait for it to finish before submitting it again." }
+  ],
+  "queued": 1,
+  "message": "1 file(s) queued for conversion. 1 file(s) skipped because they are already queued or converted."
 }
 ```
 
-**Response (Asynchronous):**
+### GET /api/jobs and GET /api/jobs/{job_id}
+
+`/api/jobs` returns `{"jobs": [...]}`; each job looks like:
+
 ```json
 {
-  "job_id": "uuid-here",
-  "status": "queued",
-  "message": "Conversion queued. Check status with /api/jobs/{job_id}"
-}
-```
-
----
-
-### Batch Conversion
-```
-POST /api/batch
-Content-Type: multipart/form-data
-```
-
-**Form Parameters:**
-- `files` (required): Multiple PDF files
-- `engine` (optional): TTS engine (default: `gtts`)
-- `voice` (optional): Voice ID
-- `speed` (optional): Speech speed 0.5-2.0 (default: `1.0`)
-
-**Response:**
-```json
-{
-  "job_count": 3,
-  "job_ids": ["uuid-1", "uuid-2", "uuid-3"],
-  "message": "All files queued for batch processing"
-}
-```
-
----
-
-### Get Job Status
-```
-GET /api/jobs/{job_id}
-```
-
-**Response:**
-```json
-{
-  "job_id": "uuid-here",
-  "filename": "document.pdf",
-  "file_path": "/path/to/document.pdf",
+  "job_id": "uuid",
+  "filename": "report.pdf",
+  "source_file": "report.pdf",
   "engine": "gtts",
   "voice": "en",
   "speed": 1.0,
-  "status": "processing|completed|failed|queued",
-  "created_at": "2026-03-17T21:00:00.000Z",
-  "started_at": "2026-03-17T21:00:05.000Z",
-  "completed_at": "2026-03-17T21:01:30.000Z",
-  "output_file": "/path/to/output.mp3",
-  "error": null
+  "status": "processing",
+  "stage": "synthesizing",
+  "chunks_done": 3,
+  "chunks_total": 12,
+  "notice": "Google TTS (Online, High Quality) is rate limiting requests - retrying in 8 s (retry 2 of 5)",
+  "text_chars": 11840,
+  "estimated_seconds": 74.2,
+  "elapsed_seconds": 21.5,
+  "created_at": "2026-12-19T11:30:00",
+  "started_at": "2026-12-19T11:30:02",
+  "completed_at": null,
+  "duration_seconds": null,
+  "output_file": null,
+  "error": null,
+  "resumed": false
 }
 ```
 
-**Status Values:**
-- `queued` - Waiting to be processed
-- `processing` - Currently being converted
-- `completed` - Successfully converted
-- `failed` - Conversion error
+- `status`: `queued`, `processing`, `completed` or `failed` (`error` says why).
+- `stage` (while processing): `extracting`, `synthesizing`, `finishing_audio`.
+- `chunks_done` / `chunks_total`: progress through the text pieces while synthesizing.
+- `notice`: set only while a piece is being retried after a rate limit or network error;
+  cleared as soon as it goes through.
+- `estimated_seconds` is the estimated total time; after the first chunk it is based on
+  the measured speed of this very document. `elapsed_seconds` is measured by the server.
+- `resumed`: the job was restarted after a server restart.
+
+An unknown id returns `404`.
+
+### GET /api/download/{job_id}
+
+The finished MP3 as an attachment, named after the document (`report.pdf` → `report.mp3`).
+`400` if the job isn't completed, `404` if the job or file doesn't exist.
+
+(With ffmpeg missing, audio is delivered as the engine produced it, e.g. WAV for the
+system engine; see `/api/health`.)
 
 ---
 
-### Download Audio File
+## How a conversion works
+
+1. **Extract** the text (PDF/ebook via PyMuPDF with OCR fallback, Office, HTML/Markdown, images via OCR).
+2. **Chunk** it at paragraph, then sentence, then word boundaries into pieces of at most `TTS_CHUNK_CHARS` characters.
+3. **Synthesize** each chunk. A chunk that fails with a rate limit or network error is retried up to `TTS_MAX_RETRIES` times, waiting `TTS_BACKOFF_BASE_SECONDS`, then double that, and so on (capped at `TTS_BACKOFF_MAX_SECONDS`, plus up to 25% random jitter). If it still fails the job fails with a message naming the chunk.
+4. **Join** the audio parts, then adjust speed and normalize volume (needs ffmpeg) and export MP3.
+
+## Errors
+
+Errors are JSON with an `error` field:
+
+```json
+{ "error": "Speed must be a number between 0.5 and 2.0, got 'abc'" }
 ```
-GET /api/download/{job_id}
-```
 
-Downloads the converted MP3 file. Returns 404 if job not found or status not completed.
+| Status | Meaning |
+|--------|---------|
+| `200` | OK (for `/convert`: nothing new was queued, see each job's `outcome`) |
+| `202` | At least one job was queued |
+| `400` | Invalid input or job not ready |
+| `404` | Unknown job or file |
+| `413` | Upload larger than `MAX_UPLOAD_MB` |
+| `500` | Unexpected server error (details in `logs/document_to_speech.log`) |
 
----
-
-## Examples
-
-### cURL - Single File
+## Example
 
 ```bash
 curl -X POST http://localhost:5000/api/convert \
-  -F "file=@document.pdf" \
-  -F "engine=gtts" \
-  -F "voice=en" \
-  -F "speed=1.0"
+  -F "files=@report.pdf" -F "files=@notes.md" \
+  -F "engine=gtts" -F "voice=en" -F "speed=1.2"
+
+curl http://localhost:5000/api/jobs/<job_id>
+curl -OJ http://localhost:5000/api/download/<job_id>
 ```
-
-### cURL - Batch
-
-```bash
-curl -X POST http://localhost:5000/api/batch \
-  -F "files=@doc1.pdf" \
-  -F "files=@doc2.pdf" \
-  -F "engine=gtts" \
-  -F "speed=1.2"
-```
-
-### cURL - Check Job Status
-
-```bash
-curl http://localhost:5000/api/jobs/uuid-here
-```
-
-### JavaScript - Convert
-
-```javascript
-const formData = new FormData();
-formData.append("file", pdfFile);
-formData.append("engine", "gtts");
-formData.append("speed", 1.2);
-formData.append("async", true);
-
-const response = await fetch("http://localhost:5000/api/convert", {
-  method: "POST",
-  body: formData
-});
-
-const job = await response.json();
-console.log(job.job_id); // Track the job
-```
-
-### JavaScript - Poll Job Status
-
-```javascript
-function checkJobStatus(jobId) {
-  fetch(`http://localhost:5000/api/jobs/${jobId}`)
-    .then(r => r.json())
-    .then(job => {
-      if (job.status === "completed") {
-        // Download link: /api/download/{jobId}
-        console.log("Ready to download:", job.output_file);
-      } else {
-        console.log("Status:", job.status);
-      }
-    });
-}
-```
-
----
-
-## Error Handling
-
-All errors return JSON with an `error` field:
-
-```json
-{
-  "error": "Invalid file type (must be PDF)"
-}
-```
-
-**Common Status Codes:**
-- `200` - Success (synchronous)
-- `202` - Accepted (asynchronous)
-- `400` - Bad request
-- `404` - Not found
-- `500` - Server error
-
----
-
-## Best Practices
-
-1. **Batch Processing**: Use `/batch` for multiple files to save API calls
-2. **Async for Large Files**: Set `async=true` for PDFs > 10MB
-3. **Poll Jobs**: Check status every 5-10 seconds instead of rapidly
-4. **Voice Selection**: List voices first to provide UI options
-5. **Speed Range**: Stay within 0.8-1.5 for natural speech
-
----
-
-## Implementation Notes
-
-- All timestamps are ISO 8601 format (UTC)
-- File uploads max 100MB
-- Temp files auto-cleanup after processing
-- Job metadata persists in `jobs/` directory
-- Audio files stored in `outputs/` directory

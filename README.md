@@ -1,30 +1,36 @@
 # Document to Speech Converter
 
-Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, and images to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, batch processing, and async job management.
+Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, and images to high-quality audio with a modern web UI and powerful REST API. Supports multiple TTS engines, multi-file uploads, and a persistent job queue that never converts the same file twice.
 
 ## ✨ Features
 
 ### 🖥️ Modern Web UI
 - Drag-and-drop upload for documents, ebooks, web pages, and images
-- Real-time TTS engine & voice selection
-- Speed control (0.5x - 2.0x)
-- Batch file processing
-- Live job status with progress bar and estimated time remaining
+- Engine, voice and speed selection; every input is validated in the browser before upload,
+  using the limits the backend reports (`/api/options`)
+- Several files at once
+- Live job status: progress bar, "part X of Y", time remaining, and a visible notice while a
+  rate-limited part is being retried
+- Tells you to wait if you submit a file that is already converting, and reuses the audio
+  of a file that was already converted (nothing is processed twice)
 - Jobs (and their audio) persist between sessions
 - One-click audio download
 
 ### 🔌 REST API
-- Single & batch file conversion endpoints
-- Async job queue for large documents; unfinished jobs resume after a restart
-- Voice listing by engine
-- Job status polling
-- Direct audio file downloads
-- JSON responses for easy integration
+- One `/api/convert` endpoint for one or many files; every conversion is queued
+- A single background worker processes jobs one at a time, in order; unfinished jobs resume after a restart
+- Input validation (speed range, engine, voice, file type, empty files) before anything is queued
+- Duplicate detection against the jobs folder (same content + engine + voice + speed)
+- Voice listing by engine, job status polling, direct audio downloads
+- JSON responses throughout
 
 ### ⚙️ Multiple TTS Engines
-- **Google TTS** - Online, high quality, 15+ languages
+- **Google TTS** - Online, high quality, multiple languages
 - **System TTS** - Offline, fast, Windows/macOS/Linux compatible
-- **Pluggable architecture** - Ready for ElevenLabs, Coqui, etc.
+- **Chunked synthesis** - text is split at paragraph/sentence boundaries before it is sent
+  to the engine, so long books work
+- **Rate-limit handling** - a chunk that is rate limited (or hits a network error) is retried
+  with exponential backoff before the job gives up
 
 ### 📄 Supported File Types
 
@@ -37,18 +43,17 @@ Convert PDFs, ebooks, Word/OpenDocument files, web pages, Markdown, plain text, 
 | Images | `.png` `.jpg` `.jpeg` `.tif` `.tiff` `.bmp` `.gif` `.webp` | Tesseract OCR (multi-page TIFFs supported) — requires Tesseract installed |
 
 ### 🎵 Audio Processing
-- Speed adjustment (0.5x - 2.0x)
+- Speed adjustment (0.5x - 2.0x by default)
 - Volume normalization
-- Multiple output formats (MP3, WAV, M4B)
-- Chapter splitting support
-- Audio metadata retrieval
+- MP3 output
 
 ---
 
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.8+
+- **Python 3.10, 3.11 or 3.12** (developed on 3.12; 3.13+ is not supported because pydub needs
+  the `audioop` module that Python 3.13 removed)
 - FFmpeg and Tesseract OCR: **`SETUP.sh` installs these for you** (via Homebrew,
   apt, dnf, pacman or zypper; it may ask for your password)
 
@@ -70,7 +75,9 @@ chmod +x SETUP.sh
 The setup script will:
 - ✅ Install ffmpeg and tesseract with your system's package manager (stops with clear
   instructions if it can't)
-- ✅ Create a Python virtual environment and install all dependencies
+- ✅ Create a Python virtual environment and install the dependencies from `pyproject.toml`
+- ✅ Write a `.env` file with the default settings (an existing `.env` is never overwritten;
+  settings it is missing are appended)
 - ✅ Install the test tools and enable the pre-commit hook
 - ✅ Offer to start the app
 
@@ -90,21 +97,21 @@ new terminal** before running the backend or installing packages. Your prompt wi
 ```bash
 python3 -m venv venv          # first time only
 source venv/bin/activate
-pip install -r requirements-dev.txt   # first time, or after requirements change
+pip install -e ".[dev]"            # first time, or after pyproject.toml changes
 ```
 
 **Windows — Command Prompt:**
 ```bat
 python -m venv venv
 venv\Scripts\activate.bat
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 ```
 
 **Windows — PowerShell:**
 ```powershell
 python -m venv venv
 venv\Scripts\Activate.ps1
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 ```
 If PowerShell says running scripts is disabled, allow local scripts for your user once,
 then activate again:
@@ -120,7 +127,7 @@ move `pip`, `flask`, and `activate` stop working (errors like
 without deleting anything:
 ```bash
 python3 -m venv venv                                   # rewrites activate scripts
-venv/bin/python -m pip install --force-reinstall pip -r requirements-dev.txt
+venv/bin/python -m pip install --force-reinstall pip -e ".[dev]"
 ```
 (On Windows use `python` and `venv\Scripts\python`.)
 
@@ -149,7 +156,7 @@ Press **Ctrl+C** to stop both servers. Output from each server is prefixed with
 | Option | Effect |
 |--------|--------|
 | `./start.sh --no-browser` | Don't open a browser (e.g. over SSH) |
-| `FRONTEND_PORT=8090 ./start.sh` | Serve the UI on another port if 8080 is taken |
+| `FRONTEND_PORT=8090 ./start.sh` | Serve the UI on another port for this run (or set `FRONTEND_PORT` in `.env`) |
 
 > **Which link do I open?** The web UI (port 8080). The `Running on http://...:5000`
 > lines Flask prints are the **backend API**. Opening one shows a JSON health status
@@ -160,8 +167,8 @@ The UI talks to the API on whatever host it was loaded from, so you can also ope
 
 **Manual startup** (two terminals, venv active in both):
 ```bash
-python run.py                                    # Terminal 1: backend API on :5000
-python -m http.server 8080 --directory frontend  # Terminal 2: web UI on :8080
+python run.py                          # Terminal 1: backend API (BACKEND_PORT in .env, default 5000)
+python -m backend.frontend_server      # Terminal 2: web UI (FRONTEND_PORT in .env, default 8080)
 ```
 
 ### Troubleshooting Startup
@@ -169,6 +176,7 @@ python -m http.server 8080 --directory frontend  # Terminal 2: web UI on :8080
 **"Port ... is already in use"?**
 - Port 5000: Document to Speech (or another app) is already running. Stop it first.
 - Port 8080: another program uses it. Run `FRONTEND_PORT=8090 ./start.sh`.
+- `start.sh` already moves to the next free port on its own and tells you when it does.
 
 **"API Unavailable" banner in the UI?**
 - Check that http://localhost:5000/api/health returns a response.
@@ -193,32 +201,30 @@ steps above in two Command Prompt/PowerShell windows (with the venv activated, s
 
 1. **Upload files**: Drag documents, ebooks, web pages, or images into the drop zone, or click to browse
 2. **Configure**: Select TTS engine, voice, and playback speed
-3. **Process**: Click "Convert" to start processing
-4. **Monitor**: Check the Jobs tab for real-time status
+3. **Convert**: Click "Convert". The files are validated first (type, size, empty files,
+   speed, engine, voice), then queued
+4. **Monitor**: The Jobs tab shows each job's progress, "part X of Y" and time remaining.
+   It polls the server every 2 seconds while anything is queued or running, because a
+   conversion takes minutes and the upload request returns immediately
 5. **Download**: Get your audio file when ready
+
+**Submitting the same file twice:** if a file with the same content and settings is already
+queued or converting, the UI tells you to wait for it to finish and nothing new is queued.
+If it was already converted, nothing is processed again — download the existing audio
+from the Jobs tab. Changing the engine, voice or speed counts as a different conversion.
 
 ### REST API
 
 See [API.md](./API.md) for complete endpoint documentation.
 
-#### Convert a Single File
+#### Convert One or Many Files
 ```bash
 curl -X POST http://localhost:5000/api/convert \
-  -F "file=@document.pdf" \
-  -F "engine=gtts" \
-  -F "voice=en" \
-  -F "speed=1.2" \
-  -F "async=true"
-```
-
-#### Batch Processing
-```bash
-curl -X POST http://localhost:5000/api/batch \
   -F "files=@report.pdf" \
   -F "files=@notes.md" \
-  -F "files=@scan.png" \
   -F "engine=gtts" \
-  -F "speed=1.0"
+  -F "voice=en" \
+  -F "speed=1.2"
 ```
 
 #### Check Job Status
@@ -233,7 +239,7 @@ Every conversion gets its own folder in `jobs/` (at the project root, git-ignore
 
 ```
 jobs/<job_id>/
-├── job.json        # status, settings, progress and timings
+├── job.json        # status, settings, progress, timings and a fingerprint of the conversion
 ├── report.pdf      # the original document you uploaded
 └── report.mp3      # the finished audio (named after the document)
 ```
@@ -243,6 +249,8 @@ jobs/<job_id>/
   when the server starts again.
 - The ETA starts from typical speeds and then learns from conversions finished on your
   machine, so it gets more accurate the more you use it.
+- The `fingerprint` (file content + engine + voice + speed) is how duplicate submissions are
+  recognised, so renaming a file doesn't make it a new conversion.
 - To free up space, delete a job's folder (or all of `jobs/`) while the app is stopped.
 
 ---
@@ -256,7 +264,7 @@ jobs/<job_id>/
 
 **Backend** (virtual environment active):
 ```bash
-pip install -r requirements-dev.txt   # once (SETUP.sh does this)
+pip install -e ".[dev]"            # once (SETUP.sh does this)
 pytest                                # all tests + coverage report
 pytest --cov-report=html              # browsable report in htmlcov/index.html
 ```
@@ -267,8 +275,9 @@ npm install                           # once (SETUP.sh does this)
 npm test                              # all tests + coverage; HTML report in coverage-frontend/
 ```
 
-Neither suite needs network, ffmpeg, or Tesseract: speech synthesis, OCR, and (for the
-frontend) the backend API are mocked. The frontend tests load the real `index.html`
+Neither suite needs network: speech synthesis, OCR, and (for the frontend) the backend API
+are mocked, and the backend suite fails any test that tries to reach the real Google TTS
+service. The frontend tests load the real `index.html`
 and drive it like a user would: adding/removing files, converting, reading job status.
 
 ### Pre-commit hook
@@ -282,7 +291,7 @@ enables it; to enable it manually (once per clone):
 git config core.hooksPath .githooks
 ```
 
-In an emergency you can skip it with `git commit --no-verify`.
+Never bypass the hook (`--no-verify`): fix the failing test or coverage drop instead.
 
 ---
 
@@ -290,31 +299,34 @@ In an emergency you can skip it with `git commit --no-verify`.
 
 ```
 .
-├── backend/                          # Flask API server
-│   ├── app.py                       # Main API application
+├── backend/                          # Flask API server (a Python package)
+│   ├── app.py                       # create_app() factory + the REST endpoints
+│   ├── config.py                    # Settings, read from .env / the environment
+│   ├── logging_config.py            # Console + rotating-file logging
 │   ├── converters/
 │   │   ├── document_processor.py   # Picks an extractor per file type
 │   │   ├── pdf_processor.py        # PDF/ebook extraction + OCR
-│   │   ├── pipeline.py             # Extract → speak → post-process
-│   │   ├── tts_engine.py           # TTS abstraction layer
-│   │   └── audio_processor.py      # Speed, volume, format conversion
+│   │   ├── chunking.py             # Splits text at natural boundaries
+│   │   ├── backoff.py              # Exponential-backoff retries
+│   │   ├── tts_engine.py           # Engines (Google, system) + chunked synthesis
+│   │   ├── audio_processor.py      # Joins parts; speed, volume, MP3 export
+│   │   └── pipeline.py             # Extract → chunk → speak → post-process
 │   ├── frontend_server.py          # Serves the UI + its config.js (used by start.sh)
 │   └── tasks/
-│       └── job_queue.py            # Persistent jobs, background queue, ETA
+│       └── job_queue.py            # Persistent jobs, worker, duplicate check, ETA
 ├── frontend/
-│   ├── index.html                  # Modern web UI (no build required)
-│   └── app.js                      # UI behaviour
+│   ├── index.html                  # Web UI (no build required)
+│   └── app.js                      # UI behaviour and input validation
 ├── frontend-tests/                  # Jest suite (run: npm test)
-├── examples/                        # Integration examples & scripts
-├── legacy/                          # Original simple scripts
-├── jobs/                            # One folder per job: document, audio, status (git-ignored)
 ├── tests/                           # pytest suite (run: pytest)
+├── jobs/                            # One folder per job: document, audio, status (git-ignored)
+├── logs/                            # Rotating log file (git-ignored)
+├── .env                             # Your settings; created by SETUP.sh (git-ignored)
 ├── .githooks/pre-commit             # Runs both test suites + coverage before each commit
-├── requirements.txt                # Python dependencies
-├── requirements-dev.txt            # + pytest, pytest-cov
-├── pyproject.toml                  # pytest & coverage config (80% minimum)
+├── pyproject.toml                  # Dependencies, pytest & coverage config (80% minimum)
 ├── package.json                    # Jest config (60% minimum)
-├── SETUP.sh                        # Quick setup script
+├── run.py                          # Starts the backend API
+├── SETUP.sh                        # One-time setup
 ├── start.sh                        # Starts backend + UI, opens browser
 ├── API.md                          # REST API documentation
 └── README.md                       # This file
@@ -324,14 +336,37 @@ In an emergency you can skip it with `git commit --no-verify`.
 
 ## 🔧 Configuration
 
-### Environment Variables
+### Settings (`.env`)
 
-```bash
-export FLASK_ENV=production
-export FLASK_HOST=0.0.0.0
-export FLASK_PORT=5000
-export MAX_FILE_SIZE=100  # MB
-```
+All settings live in one file, `.env` in the project folder. `SETUP.sh` creates it with the
+defaults below (and never overwrites an existing one; it only appends settings that are
+missing). Edit the file and restart to change anything. A real environment variable
+overrides `.env` for one run, e.g. `FRONTEND_PORT=8090 ./start.sh`. An invalid value stops
+the server at start-up with a message naming the setting.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `HOST` | `0.0.0.0` | Interface both servers listen on |
+| `BACKEND_PORT` / `FRONTEND_PORT` | `5000` / `8080` | Preferred ports (`start.sh` moves on if taken) |
+| `JOBS_DIR` | `jobs` | Where jobs are stored (relative to the project folder) |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
+| `LOG_FILE` | `logs/document_to_speech.log` | Rotating log file; empty = console only |
+| `MAX_UPLOAD_MB` | `100` | Upload limit per request |
+| `DEFAULT_ENGINE` | `gtts` | Engine used when none is given |
+| `SPEED_MIN` / `SPEED_MAX` / `DEFAULT_SPEED` | `0.5` / `2.0` / `1.0` | Allowed speed range (the UI slider follows it) |
+| `TTS_CHUNK_CHARS` | `1000` | Size of the text pieces sent to the TTS engine |
+| `TTS_MAX_RETRIES` | `5` | Retries per piece on a rate limit or network error |
+| `TTS_BACKOFF_BASE_SECONDS` | `2` | First wait; doubles each retry (2, 4, 8, 16, 32 s) |
+| `TTS_BACKOFF_MAX_SECONDS` | `60` | Longest single wait |
+| `OCR_SCALE` | `1.7` | Render scale for OCR of scanned pages |
+| `TARGET_LOUDNESS_DBFS` | `-20` | Volume normalization target |
+| `SYSTEM_TTS_RATE` / `SYSTEM_TTS_VOLUME` | `150` / `0.9` | System voice speed (words/min) and volume |
+
+### Logging
+
+Both servers log to the console (prefixed `[backend]` / `[frontend]` by `start.sh`) and to
+`logs/document_to_speech.log` (5 MB files, 3 kept). Each retry, failed job and rejected
+request is logged with its reason.
 
 ### TTS Engine Configuration
 
@@ -355,7 +390,7 @@ export MAX_FILE_SIZE=100  # MB
 Make sure the virtual environment is activated (see
 [Virtual Environment](#-virtual-environment)), then reinstall dependencies:
 ```bash
-pip install -r requirements.txt
+pip install -e ".[dev]"
 ```
 
 ### "Couldn't find ffmpeg"
@@ -381,23 +416,23 @@ sudo apt install tesseract-ocr
 ```
 
 ### API Returns 500 Errors
-```bash
-# Run in debug mode for detailed logs
-python backend/app.py --debug
-```
+Check `logs/document_to_speech.log` (the full traceback is there), or run with
+`LOG_LEVEL=DEBUG python run.py --debug`.
+
+### A job fails with "rate limiting requests" / "request failed"
+Google TTS throttled or couldn't be reached. Each piece is already retried with growing
+waits; if it still fails, raise `TTS_MAX_RETRIES` / `TTS_BACKOFF_MAX_SECONDS` in `.env`,
+lower `TTS_CHUNK_CHARS`, or use the offline `system` engine. Submitting the file again
+retries it (failed jobs aren't treated as duplicates).
 
 ### Slow Conversion
-- Use `system` TTS for offline mode
-- Set speed to 1.2-1.5x
-- Use async mode for files >10MB
+- Use `system` TTS for offline mode (much faster than Google TTS)
 
 ---
 
 ## 📚 Documentation
 
 - **[API.md](./API.md)** - Complete REST API reference
-- **[examples/](./examples/)** - Integration examples & scripts
-- **[legacy/](./legacy/)** - Original simple CLI scripts
 
 ---
 
@@ -405,63 +440,25 @@ python backend/app.py --debug
 
 ### Completed ✅
 - Web UI with drag-and-drop upload
-- REST API with async job queue
+- REST API with a persistent, single-worker job queue
 - Multiple TTS engines
 - Audio post-processing
-- Batch file conversion
+- Multi-file conversion
+- Chunked synthesis with exponential backoff on rate limits
+- Input validation (backend and UI) and duplicate-conversion detection
+- Settings in `.env`, application factory, logging
 
 ### Coming Soon 🔜
 - [ ] ElevenLabs TTS integration (ultra-high quality voices)
 - [ ] Coqui TTS support (open-source neural voices)
 - [ ] Cloud storage integration (AWS S3, Google Drive)
 - [ ] Podcast platform publishing
-- [ ] Advanced text preprocessing & cleanup
+- [ ] Advanced text preprocessing & cleanup (headers/footers, page numbers, footnotes)
 - [ ] Conversation history & analytics
 - [ ] Docker containerization
 - [ ] Webhook notifications
 - [ ] Authentication & multi-user support
 - [ ] Chapter management & metadata
-
----
-
-## 💡 Examples
-
-### Python Integration
-```python
-import requests
-
-# Single file conversion
-response = requests.post(
-    "http://localhost:5000/api/convert",
-    files={"file": open("document.pdf", "rb")},
-    data={
-        "engine": "gtts",
-        "voice": "en",
-        "speed": 1.2,
-        "async": True
-    }
-)
-
-job_id = response.json()["job_id"]
-print(f"Job queued: {job_id}")
-```
-
-### JavaScript Integration
-```javascript
-const formData = new FormData();
-formData.append("file", pdfFile);
-formData.append("engine", "gtts");
-formData.append("speed", 1.2);
-formData.append("async", true);
-
-const response = await fetch("http://localhost:5000/api/convert", {
-  method: "POST",
-  body: formData
-});
-
-const job = await response.json();
-console.log(`Job ID: ${job.job_id}`);
-```
 
 ---
 

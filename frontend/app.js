@@ -5,13 +5,24 @@ const API_HOST = (window.location.protocol.startsWith("http") && window.location
 const API_PORT = (window.DTS_CONFIG && window.DTS_CONFIG.apiPort) || 5000;
 const API_BASE = `http://${API_HOST}:${API_PORT}/api`;
 
-// Keep in sync with SUPPORTED_EXTENSIONS in backend/converters/document_processor.py
-const SUPPORTED_EXTENSIONS = [
-    "pdf", "epub", "mobi", "fb2", "xps",
-    "docx", "odt", "rtf",
-    "txt", "md", "markdown", "html", "htm",
-    "png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp"
-];
+// Used only until /api/options answers (or if it can't be reached). The backend is the
+// source of truth for engines, speed range, upload limit and supported formats.
+const FALLBACK_OPTIONS = {
+    engines: [
+        { id: "gtts", label: "Google TTS (Online, High Quality)" },
+        { id: "system", label: "System TTS (Offline, Fast)" },
+    ],
+    defaultEngine: "gtts",
+    speed: { min: 0.5, max: 2.0, step: 0.1, default: 1.0 },
+    maxUploadMb: 100,
+    extensions: [
+        "pdf", "epub", "mobi", "fb2", "xps",
+        "docx", "odt", "rtf",
+        "txt", "md", "markdown", "html", "htm",
+        "png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp"
+    ],
+};
+let options = FALLBACK_OPTIONS;
 
 // Escape user/server-provided text (file names, error messages) before putting it in HTML
 function escapeHtml(value) {
@@ -35,14 +46,15 @@ const engineSelect = document.getElementById("engine");
 const voiceSelect = document.getElementById("voice");
 const speedRange = document.getElementById("speed");
 const speedValue = document.getElementById("speedValue");
-const asyncCheckbox = document.getElementById("async");
 const jobsList = document.getElementById("jobsList");
 const alert = document.getElementById("alert");
+const limitsHint = document.getElementById("limitsHint");
+const limitsHintDefault = limitsHint.textContent;
 
 // Setup
 fileInput.type = "file";
 fileInput.multiple = true;
-fileInput.accept = SUPPORTED_EXTENSIONS.map(ext => "." + ext).join(",");
+fileInput.accept = options.extensions.map(ext => "." + ext).join(",");
 
 // Event listeners
 dropZone.addEventListener("click", () => fileInput.click());
@@ -85,17 +97,49 @@ voiceSelect.addEventListener("change", () => {
     setLanguage(languageOf(currentVoices.find(v => v.id === voiceSelect.value)));
 });
 
-// "i" button next to the async checkbox toggles a plain-language explanation
-const asyncInfoBtn = document.getElementById("asyncInfoBtn");
-const asyncInfo = document.getElementById("asyncInfo");
-asyncInfoBtn.addEventListener("click", () => {
-    const open = asyncInfo.hidden;
-    asyncInfo.hidden = !open;
-    asyncInfoBtn.setAttribute("aria-expanded", String(open));
-});
-speedRange.addEventListener("input", (e) => {
-    speedValue.textContent = parseFloat(e.target.value).toFixed(1) + "x";
-});
+speedRange.addEventListener("input", () => showSpeed());
+
+function showSpeed() {
+    speedValue.textContent = parseFloat(speedRange.value).toFixed(1) + "x";
+}
+
+// Fill the engine list, speed slider, file picker and hint from the backend's /options
+function applyOptions(next) {
+    options = next;
+    const previousEngine = engineSelect.value;
+    engineSelect.innerHTML = options.engines.map(e =>
+        `<option value="${escapeHtml(e.id)}">${escapeHtml(e.label)}</option>`
+    ).join("");
+    engineSelect.value = options.engines.some(e => e.id === previousEngine)
+        ? previousEngine : options.defaultEngine;
+
+    speedRange.min = options.speed.min;
+    speedRange.max = options.speed.max;
+    speedRange.step = options.speed.step;
+    speedRange.value = options.speed.default;
+    showSpeed();
+
+    fileInput.accept = options.extensions.map(ext => "." + ext).join(",");
+    limitsHint.textContent = `${limitsHintDefault} - up to ${options.maxUploadMb} MB per upload`;
+}
+
+async function loadOptions() {
+    try {
+        const response = await fetch(`${API_BASE}/options`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        applyOptions({
+            engines: data.engines,
+            defaultEngine: data.default_engine,
+            speed: data.speed,
+            maxUploadMb: data.max_upload_mb,
+            extensions: data.supported_formats,
+        });
+    } catch (e) {
+        console.error("Failed to load options, using built-in defaults:", e);
+        applyOptions(FALLBACK_OPTIONS);
+    }
+}
 
 // Tab switching
 document.querySelectorAll(".tab-btn").forEach(btn => {
@@ -114,17 +158,39 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
     });
 });
 
+const fileKey = f => `${f.name}|${f.size}|${f.lastModified}`;
+
 function handleFiles(files) {
-    const isSupported = f => SUPPORTED_EXTENSIONS.includes(f.name.split(".").pop().toLowerCase());
+    const isSupported = f => options.extensions.includes(f.name.split(".").pop().toLowerCase());
     const supported = files.filter(isSupported);
     const rejected = files.filter(f => !isSupported(f));
-    if (rejected.length > 0) {
-        showAlert(`Skipped unsupported file(s): ${rejected.map(f => f.name).join(", ")}`, "error");
+
+    const known = new Set(selectedFiles.map(fileKey));
+    const fresh = [];
+    const duplicates = [];
+    for (const f of supported) {
+        if (known.has(fileKey(f))) {
+            duplicates.push(f);
+        } else {
+            known.add(fileKey(f));
+            fresh.push(f);
+        }
     }
-    if (supported.length === 0) {
+
+    const notes = [];
+    if (rejected.length > 0) {
+        notes.push(`Skipped unsupported file(s): ${rejected.map(f => f.name).join(", ")}`);
+    }
+    if (duplicates.length > 0) {
+        notes.push(`Ignored duplicate file(s): ${duplicates.map(f => f.name).join(", ")}`);
+    }
+    if (notes.length > 0) {
+        showAlert(notes.join(". "), rejected.length > 0 ? "error" : "info");
+    }
+    if (fresh.length === 0) {
         return;
     }
-    selectedFiles = [...selectedFiles, ...supported];
+    selectedFiles = [...selectedFiles, ...fresh];
     updateFileList();
 }
 
@@ -223,46 +289,70 @@ async function loadVoices() {
     voiceSelect.value = chooseVoice(voices, engine, selectedLanguage).id;
 }
 
+// Returns a message describing the first problem with the current form, or null if it's valid
+function validateSubmission() {
+    if (selectedFiles.length === 0) return "Choose at least one file to convert.";
+
+    const unsupported = selectedFiles.filter(f => !options.extensions.includes(f.name.split(".").pop().toLowerCase()));
+    if (unsupported.length > 0) {
+        return `Unsupported file type: ${unsupported.map(f => f.name).join(", ")}`;
+    }
+    const empty = selectedFiles.filter(f => f.size === 0);
+    if (empty.length > 0) {
+        return `Empty file(s) can't be converted: ${empty.map(f => f.name).join(", ")}`;
+    }
+    const totalMb = selectedFiles.reduce((sum, f) => sum + f.size, 0) / 1024 / 1024;
+    if (totalMb > options.maxUploadMb) {
+        return `The selected files total ${totalMb.toFixed(1)} MB, over the ${options.maxUploadMb} MB upload limit. `
+            + "Remove some files and convert them in smaller groups.";
+    }
+
+    if (!options.engines.some(e => e.id === engineSelect.value)) {
+        return "Choose a TTS engine.";
+    }
+    if (!voiceSelect.value || !currentVoices.some(v => v.id === voiceSelect.value)) {
+        return "Choose a voice.";
+    }
+    const speed = Number(speedRange.value);
+    if (speedRange.value === "" || !Number.isFinite(speed)
+            || speed < options.speed.min || speed > options.speed.max) {
+        return `Speed must be a number between ${options.speed.min} and ${options.speed.max}.`;
+    }
+    return null;
+}
+
+// One alert for a whole submission: queued files, files already running (wait!), files already done
+function summarizeOutcomes(data) {
+    const jobs = data.jobs || [];
+    const withOutcome = outcome => jobs.filter(j => j.outcome === outcome);
+    const queued = withOutcome("queued");
+    const running = withOutcome("already_in_progress");
+    const done = withOutcome("already_completed");
+
+    const parts = [];
+    if (queued.length > 0) parts.push(`${queued.length} file(s) queued for conversion.`);
+    [...running, ...done].forEach(j => parts.push(j.message));
+
+    const type = running.length > 0 ? "warning" : queued.length > 0 ? "success" : "info";
+    return { type, text: parts.join(" ") || data.message || "Nothing to convert." };
+}
+
 async function convertFiles() {
-    if (selectedFiles.length === 0) return;
+    const problem = validateSubmission();
+    if (problem) {
+        showAlert(problem, "error");
+        return;
+    }
 
     const formData = new FormData();
     formData.append("engine", engineSelect.value);
-    // Voice is optional - only add if selected
-    const voice = voiceSelect.value;
-    if (voice) {
-        formData.append("voice", voice);
-    }
+    formData.append("voice", voiceSelect.value);
     formData.append("speed", speedRange.value);
-    formData.append("async", asyncCheckbox.checked);
+    selectedFiles.forEach(file => formData.append("files", file));
 
-    // /api/convert takes one file in "file"; /api/batch takes several in "files"
-    const single = selectedFiles.length === 1;
-    selectedFiles.forEach(file => {
-        formData.append(single ? "file" : "files", file);
-    });
-
-    const waitForResult = single && !asyncCheckbox.checked;
     try {
         convertBtn.disabled = true;
-        if (waitForResult) {
-            convertBtn.textContent = "Converting… please keep this page open";
-        }
-        const endpoint = single ? "/convert" : "/batch";
-        const url = `${API_BASE}${endpoint}`;
-        
-        console.log("Converting files...");
-        console.log(`POST ${url}`);
-        console.log(`Files: ${selectedFiles.map(f => f.name).join(', ')}`);
-        console.log(`Engine: ${engineSelect.value}`);
-        console.log(`Speed: ${speedRange.value}`);
-        
-        const response = await fetch(url, {
-            method: "POST",
-            body: formData
-        });
-
-        console.log(`Response status: ${response.status}`);
+        const response = await fetch(`${API_BASE}/convert`, { method: "POST", body: formData });
 
         // Error pages (e.g. from a proxy) may not be JSON; that's not a connection failure
         let data;
@@ -273,28 +363,22 @@ async function convertFiles() {
                 ? "File is too large to upload."
                 : `Server error (HTTP ${response.status})` };
         }
-        console.log("Response:", data);
 
-        if (response.ok || response.status === 202) {
-            showAlert(response.status === 202 || !single
-                ? `${selectedFiles.length} file(s) queued for conversion`
-                : "Conversion finished - download it from the Jobs tab", "success");
+        if (response.ok) {
+            const { type, text } = summarizeOutcomes(data);
+            showAlert(text, type);
             selectedFiles = [];
             updateFileList();
             // Show the job(s): progress for queued ones, the download for finished ones
             document.querySelector('[data-tab="jobs"]').click();
         } else {
-            const errorMsg = data.error || data.message || "Conversion failed";
-            console.error("Error response:", data);
-            showAlert(errorMsg, "error");
+            showAlert(data.error || data.message || "Conversion failed", "error");
             convertBtn.disabled = false;  // files are still selected, let the user retry
         }
     } catch (e) {
         console.error("Fetch error:", e);
         showAlert(`Connection error: ${e.message}. Is the API running? (./start.sh)`, "error");
         convertBtn.disabled = false;
-    } finally {
-        convertBtn.textContent = "Convert";
     }
 }
 
@@ -309,6 +393,7 @@ const STAGE_LABELS = {
     extracting: "Reading document…",
     synthesizing: "Converting text to speech",
     finishing_audio: "Finishing audio…",
+    rate_limited: "Waiting out a rate limit…",
 };
 
 // Progress bar width and status line for a job, from the server's estimate
@@ -330,9 +415,10 @@ function jobProgress(job) {
     // Never show 100% until the server says it's done
     const percent = Math.min(95, Math.max(5, (elapsed / job.estimated_seconds) * 100));
     const remaining = job.estimated_seconds - elapsed;
-    const label = STAGE_LABELS[job.stage] || STAGE_LABELS.synthesizing;
+    const label = (job.notice && STAGE_LABELS.rate_limited) || STAGE_LABELS[job.stage] || STAGE_LABELS.synthesizing;
+    const part = job.chunks_total ? ` (part ${Math.min(job.chunks_total, (job.chunks_done || 0) + 1)} of ${job.chunks_total})` : "";
     const eta = remaining > 1 ? `about ${formatDuration(remaining)} left` : "almost done";
-    return { percent, text: `${label.replace(/…$/, "")} - ${eta}` };
+    return { percent, text: `${label.replace(/…$/, "")}${part} - ${eta}` };
 }
 
 function renderJob(job) {
@@ -352,6 +438,7 @@ function renderJob(job) {
             <div class="progress-bar" style="width: ${percent}%"></div>
         </div>
         <div class="job-eta">${escapeHtml(text)}</div>
+        ${job.notice && job.status === "processing" ? `<div class="job-notice">${escapeHtml(job.notice)}</div>` : ''}
         ${job.status === "completed" ? `
             <div class="job-actions">
                 <button class="btn-primary btn-small" data-download-job="${escapeHtml(job.job_id)}">Download</button>
@@ -403,10 +490,13 @@ function downloadJob(jobId) {
     window.open(`${API_BASE}/download/${jobId}`, "_blank");
 }
 
+let alertTimer = null;
+
 function showAlert(message, type) {
     alert.textContent = message;
     alert.className = `alert show alert-${type}`;
-    setTimeout(() => alert.classList.remove("show"), 5000);
+    clearTimeout(alertTimer);
+    alertTimer = setTimeout(() => alert.classList.remove("show"), 5000);
 }
 
 // Check API health
@@ -453,8 +543,9 @@ async function checkAPIHealth() {
 }
 
 // Initial setup
-function initializeUI() {
+async function initializeUI() {
     checkAPIHealth();
+    await loadOptions();  // engines decide which voice list to load
     loadVoices();
     
     // Recheck health every 10 seconds
@@ -467,9 +558,9 @@ document.addEventListener('DOMContentLoaded', initializeUI);
 // Expose internals to the Jest tests (no effect in the browser)
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
-        handleFiles, removeFile, loadVoices, convertFiles, refreshJobs,
-        checkAPIHealth, initializeUI, escapeHtml, formatDuration, jobProgress,
-        SUPPORTED_EXTENSIONS, JOBS_POLL_MS,
-        getState: () => ({ selectedFiles, polling: jobsPollTimer !== null }),
+        handleFiles, removeFile, loadVoices, loadOptions, convertFiles, validateSubmission,
+        refreshJobs, checkAPIHealth, initializeUI, escapeHtml, formatDuration, jobProgress,
+        FALLBACK_OPTIONS, JOBS_POLL_MS,
+        getState: () => ({ selectedFiles, options, polling: jobsPollTimer !== null }),
     };
 }
