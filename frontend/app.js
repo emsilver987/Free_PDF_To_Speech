@@ -47,6 +47,7 @@ const convertBtn = document.getElementById("convertBtn");
 const clearBtn = document.getElementById("clearBtn");
 const engineSelect = document.getElementById("engine");
 const voiceSelect = document.getElementById("voice");
+const sampleBtn = document.getElementById("sampleBtn");
 const speedRange = document.getElementById("speed");
 const speedValue = document.getElementById("speedValue");
 const jobsList = document.getElementById("jobsList");
@@ -90,12 +91,16 @@ fileList.addEventListener("click", (e) => {
     if (btn) removeFile(Number(btn.dataset.removeIndex));
 });
 jobsList.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-download-job]");
-    if (btn) downloadJob(btn.dataset.downloadJob);
+    const download = e.target.closest("[data-download-job]");
+    if (download) return downloadJob(download.dataset.downloadJob);
+    const action = e.target.closest("[data-job-action]");
+    if (action) runJobAction(action.dataset.jobId, action.dataset.jobAction, action.dataset.jobName);
 });
+sampleBtn.addEventListener("click", playSample);
 
-engineSelect.addEventListener("change", loadVoices);
+engineSelect.addEventListener("change", () => { stopSample(); loadVoices(); });
 voiceSelect.addEventListener("change", () => {
+    stopSample();
     rememberVoice(engineSelect.value, voiceSelect.value);
     setLanguage(languageOf(currentVoices.find(v => v.id === voiceSelect.value)));
 });
@@ -310,6 +315,11 @@ function validateSubmission() {
             + "Remove some files and convert them in smaller groups.";
     }
 
+    return validateSettings();
+}
+
+// Engine, voice and speed: needed both to convert and to play a sample
+function validateSettings() {
     if (!options.engines.some(e => e.id === engineSelect.value)) {
         return "Choose a TTS engine.";
     }
@@ -407,6 +417,12 @@ function jobProgress(job) {
     if (job.status === "failed") {
         return { percent: 0, text: "Failed" };
     }
+    if (job.status === "cancelled") {
+        return { percent: 0, text: "Cancelled" };
+    }
+    if (job.cancel_requested) {
+        return { percent: job.status === "processing" ? 5 : 0, text: "Cancelling - stopping after the current part…" };
+    }
     if (job.status !== "processing") {
         return { percent: 0, text: job.resumed ? "Resumed after restart - waiting to start…" : "Waiting in queue…" };
     }
@@ -421,6 +437,30 @@ function jobProgress(job) {
     const part = job.chunks_total ? ` (part ${Math.min(job.chunks_total, (job.chunks_done || 0) + 1)} of ${job.chunks_total})` : "";
     const eta = remaining > 1 ? `about ${formatDuration(remaining)} left` : "almost done";
     return { percent, text: `${label.replace(/…$/, "")}${part} - ${eta}` };
+}
+
+// Buttons for what can be done with a job in its current state
+function renderJobActions(job) {
+    const id = escapeHtml(job.job_id);
+    const name = escapeHtml(job.filename);
+    const action = (kind, label, cls, disabled = false) =>
+        `<button class="${cls} btn-small" data-job-action="${kind}" data-job-id="${id}" data-job-name="${name}"${disabled ? " disabled" : ""}>${label}</button>`;
+
+    const buttons = [];
+    if (job.status === "completed") {
+        buttons.push(`<button class="btn-primary btn-small" data-download-job="${id}">Download</button>`);
+    }
+    if (isActive(job.status)) {
+        buttons.push(job.cancel_requested
+            ? action("cancel", "Cancelling…", "btn-danger", true)
+            : action("cancel", "Cancel", "btn-danger"));
+    } else {
+        if (job.status === "failed" || job.status === "cancelled") {
+            buttons.push(action("retry", "Retry", "btn-secondary"));
+        }
+        buttons.push(action("delete", "Delete", "btn-danger"));
+    }
+    return `<div class="job-actions">${buttons.join("")}</div>`;
 }
 
 function renderJob(job) {
@@ -441,14 +481,10 @@ function renderJob(job) {
         </div>
         <div class="job-eta">${escapeHtml(text)}</div>
         ${job.notice && job.status === "processing" ? `<div class="job-notice">${escapeHtml(job.notice)}</div>` : ''}
-        ${job.status === "completed" ? `
-            <div class="job-actions">
-                <button class="btn-primary btn-small" data-download-job="${escapeHtml(job.job_id)}">Download</button>
-            </div>
-        ` : ''}
         ${job.status === "failed" ? `
             <div class="job-meta" style="color: #ff4757; margin-top: 8px;">${escapeHtml(job.error)}</div>
         ` : ''}
+        ${renderJobActions(job)}
     `;
     return jobEl;
 }
@@ -485,6 +521,90 @@ async function refreshJobs() {
     const jobsTabOpen = document.getElementById("jobs-tab").classList.contains("active");
     if (active && jobsTabOpen) {
         jobsPollTimer = setTimeout(refreshJobs, JOBS_POLL_MS);
+    }
+}
+
+const JOB_ACTIONS = {
+    cancel: { method: "POST", path: id => `/jobs/${id}/cancel`, done: "Cancel requested." },
+    retry: { method: "POST", path: id => `/jobs/${id}/retry`, done: "Job queued to run again." },
+    delete: { method: "DELETE", path: id => `/jobs/${id}`, done: "Job deleted." },
+};
+
+// Cancel, retry or delete a job, then refresh the list
+async function runJobAction(jobId, kind, jobName = "") {
+    const action = JOB_ACTIONS[kind];
+    if (!action) return;
+    if (kind === "delete"
+            && !window.confirm(`Delete ${jobName || "this job"} and its audio? This can't be undone.`)) {
+        return;
+    }
+    try {
+        const response = await fetch(`${API_BASE}${action.path(jobId)}`, { method: action.method });
+        let data = {};
+        try { data = await response.json(); } catch (parseError) { /* no body */ }
+        if (response.ok) {
+            showAlert(action.done, "success");
+        } else {
+            showAlert(data.error || `Could not ${kind} the job (HTTP ${response.status})`, "error");
+        }
+    } catch (e) {
+        showAlert(`Connection error: ${e.message}. Is the API running? (./start.sh)`, "error");
+    }
+    refreshJobs();
+}
+
+// --- "Play sample": hear the chosen engine, voice and speed before converting -------------
+const SAMPLE_LABEL = "▶ Play sample";
+let sampleAudio = null;
+let sampleUrl = null;
+
+function stopSample() {
+    if (sampleAudio) {
+        sampleAudio.pause();
+        sampleAudio = null;
+    }
+    if (sampleUrl) {
+        URL.revokeObjectURL(sampleUrl);
+        sampleUrl = null;
+    }
+    sampleBtn.textContent = SAMPLE_LABEL;
+}
+
+async function playSample() {
+    if (sampleAudio) {          // the button reads "Stop" while a sample plays
+        stopSample();
+        return;
+    }
+    const problem = validateSettings();
+    if (problem) {
+        showAlert(problem, "error");
+        return;
+    }
+
+    const query = new URLSearchParams({
+        engine: engineSelect.value, voice: voiceSelect.value, speed: speedRange.value,
+    });
+    sampleBtn.disabled = true;
+    sampleBtn.textContent = "Loading sample…";
+    try {
+        const response = await fetch(`${API_BASE}/sample?${query}`);
+        if (!response.ok) {
+            let message;
+            try { message = (await response.json()).error; } catch (parseError) { /* not JSON */ }
+            showAlert(message || `Couldn't load a sample (HTTP ${response.status})`, "error");
+            return;
+        }
+        sampleUrl = URL.createObjectURL(await response.blob());
+        sampleAudio = new Audio(sampleUrl);
+        sampleAudio.addEventListener("ended", stopSample);
+        await sampleAudio.play();
+        sampleBtn.textContent = "■ Stop";
+    } catch (e) {
+        stopSample();
+        showAlert(`Couldn't play the sample: ${e.message}`, "error");
+    } finally {
+        sampleBtn.disabled = false;
+        if (!sampleAudio) sampleBtn.textContent = SAMPLE_LABEL;
     }
 }
 
@@ -561,7 +681,8 @@ document.addEventListener('DOMContentLoaded', initializeUI);
 if (typeof module !== "undefined" && module.exports) {
     module.exports = {
         handleFiles, removeFile, loadVoices, loadOptions, convertFiles, validateSubmission,
-        refreshJobs, checkAPIHealth, initializeUI, escapeHtml, formatDuration, jobProgress,
+        refreshJobs, runJobAction, playSample, stopSample, checkAPIHealth, initializeUI,
+        escapeHtml, formatDuration, jobProgress,
         FALLBACK_OPTIONS, JOBS_POLL_MS,
         getState: () => ({ selectedFiles, options, polling: jobsPollTimer !== null }),
     };

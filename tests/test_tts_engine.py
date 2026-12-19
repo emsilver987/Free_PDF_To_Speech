@@ -299,3 +299,101 @@ def test_system_synthesis_errors_propagate_without_retrying(tts, tmp_path, monke
     with pytest.raises(RuntimeError, match="no driver"):
         tts.synthesize("Hello", engine="system", voice=None, output_dir=tmp_path)
     assert len(calls) == 1
+
+
+# --- cancelling ----------------------------------------------------------------------------
+
+def test_cancelling_stops_before_the_next_chunk(make_settings, tmp_path, fake_gtts):
+    import threading
+
+    from backend.converters.cancellation import JobCancelled
+
+    cancel = threading.Event()
+    tts = TTSEngine(make_settings(TTS_CHUNK_CHARS="50"))
+
+    def cancel_after_first_chunk(**info):
+        if info["chunks_done"] == 1:
+            cancel.set()
+
+    with pytest.raises(JobCancelled):
+        tts.synthesize("One sentence here. Another sentence here. A third sentence here.",
+                       engine="gtts", voice=None, output_dir=tmp_path,
+                       on_progress=cancel_after_first_chunk, cancel_event=cancel)
+    assert len(fake_gtts.calls) == 1
+    assert list(tmp_path.iterdir()) == []              # no parts left behind
+
+
+def test_cancelling_ends_a_retry_wait_early(make_settings, tmp_path, fake_gtts):
+    import threading
+    import time
+
+    from backend.converters.cancellation import JobCancelled
+
+    tts = TTSEngine(make_settings(TTS_BACKOFF_BASE_SECONDS="30", TTS_BACKOFF_MAX_SECONDS="60"))
+    fake_gtts.failures = [gTTSError("429")] * 5
+    cancel = threading.Event()
+    threading.Timer(0.2, cancel.set).start()
+
+    started = time.time()
+    with pytest.raises(JobCancelled):
+        tts.synthesize("Hello", engine="gtts", voice=None, output_dir=tmp_path, cancel_event=cancel)
+    assert time.time() - started < 5                    # not the 30 s the backoff asked for
+    assert len(fake_gtts.calls) == 1                    # and it did not try again
+
+
+def test_max_retries_can_be_overridden_per_call(make_settings, tmp_path, fake_gtts):
+    tts = TTSEngine(make_settings(TTS_MAX_RETRIES="5"))
+    fake_gtts.failures = [gTTSError("429")] * 10
+    with pytest.raises(TTSError, match="after 1 retries"):
+        tts.synthesize("Hello", engine="gtts", voice=None, output_dir=tmp_path, max_retries=1)
+    assert len(fake_gtts.calls) == 2
+
+
+# --- sample text -----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("voice, expected_start", [
+    (None, "This is a sample"), ("default", "This is a sample"), ("en", "This is a sample"),
+    ("es", "Esta es una muestra"), ("fr", "Voici un échantillon"), ("ja", "これは"),
+])
+def test_google_sample_text_follows_the_voice_language(tts, voice, expected_start):
+    assert tts.sample_text("gtts", voice).startswith(expected_start)
+
+
+def test_system_sample_text_uses_the_voices_language(tts, monkeypatch):
+    voices = [make_voice("v-fr", "Amelie", ["fr_CA"]), make_voice("v-xx", "Unknown", ["xx"])]
+    engine = MagicMock()
+    engine.getProperty.return_value = voices
+    monkeypatch.setattr(tts_module.pyttsx3, "init", lambda: engine)
+    assert tts.sample_text("system", "v-fr").startswith("Voici")
+    assert tts.sample_text("system", "v-xx").startswith("This is a sample")   # unknown -> English
+    assert tts.sample_text("system", None).startswith("This is a sample")
+
+
+def test_system_speech_is_never_synthesized_twice_at_once(tts, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    running, peak = [], []
+
+    def slow_init():
+        engine = MagicMock()
+        engine.getProperty.return_value = []
+
+        def run():
+            running.append(1)
+            peak.append(len(running))
+            time.sleep(0.05)
+            running.pop()
+
+        engine.runAndWait.side_effect = run
+        return engine
+
+    monkeypatch.setattr(tts_module.pyttsx3, "init", slow_init)
+    system = tts_module.SystemTTS()
+    threads = [threading.Thread(target=system.synthesize_chunk, args=("hi", None, tmp_path / f"{i}.wav"))
+               for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert max(peak) == 1

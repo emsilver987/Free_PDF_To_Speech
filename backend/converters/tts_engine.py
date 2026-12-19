@@ -8,6 +8,7 @@ and the resulting audio parts are joined into one file.
 import logging
 import shutil
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -16,11 +17,27 @@ from gtts import gTTS, gTTSError
 
 from .audio_processor import concatenate_audio
 from .backoff import call_with_backoff
+from .cancellation import JobCancelled
 from .chunking import split_text
 
 logger = logging.getLogger(__name__)
 
 HTTP_TOO_MANY_REQUESTS = 429
+
+# A short sentence in each language the Google engine offers, for the "Play sample" button
+SAMPLE_TEXT = {
+    "en": "This is a sample of the selected voice.",
+    "es": "Esta es una muestra de la voz seleccionada.",
+    "fr": "Voici un échantillon de la voix sélectionnée.",
+    "de": "Dies ist eine Hörprobe der ausgewählten Stimme.",
+    "it": "Questo è un campione della voce selezionata.",
+    "pt": "Esta é uma amostra da voz selecionada.",
+    "ja": "これは選択した音声のサンプルです。",
+}
+
+# pyttsx3 can't run two speech loops at once, and a sample may be requested while a
+# job is being synthesized
+_SYSTEM_TTS_LOCK = threading.Lock()
 
 
 class TTSError(RuntimeError):
@@ -97,7 +114,8 @@ class SystemTTS:
 
     def voices(self):
         try:
-            voices = pyttsx3.init().getProperty("voices")
+            with _SYSTEM_TTS_LOCK:
+                voices = pyttsx3.init().getProperty("voices")
             if voices:
                 english = pick_english_voice(voices)
                 return [
@@ -115,22 +133,23 @@ class SystemTTS:
         return [{"id": "default", "name": "System Default Voice", "default": True}]
 
     def synthesize_chunk(self, text, voice, output_file):
-        engine = pyttsx3.init()
+        with _SYSTEM_TTS_LOCK:
+            engine = pyttsx3.init()
 
-        # Use the requested voice; otherwise English (the OS default isn't always English)
-        if not voice or voice == "default":
-            english = pick_english_voice(engine.getProperty("voices") or [])
-            voice = english.id if english else None
-        if voice:
-            try:
-                engine.setProperty("voice", voice)
-            except Exception as e:
-                logger.warning("Could not set voice %s, using default: %s", voice, e)
+            # Use the requested voice; otherwise English (the OS default isn't always English)
+            if not voice or voice == "default":
+                english = pick_english_voice(engine.getProperty("voices") or [])
+                voice = english.id if english else None
+            if voice:
+                try:
+                    engine.setProperty("voice", voice)
+                except Exception as e:
+                    logger.warning("Could not set voice %s, using default: %s", voice, e)
 
-        engine.setProperty("rate", self.rate)
-        engine.setProperty("volume", self.volume)
-        engine.save_to_file(text, str(output_file))
-        engine.runAndWait()
+            engine.setProperty("rate", self.rate)
+            engine.setProperty("volume", self.volume)
+            engine.save_to_file(text, str(output_file))
+            engine.runAndWait()
 
 
 def _describe_failure(label, error):
@@ -171,11 +190,27 @@ class TTSEngine:
         if voice not in {v["id"] for v in backend.voices()}:
             raise ValueError(f"Voice {voice!r} is not available for {backend.label}")
 
-    def synthesize(self, text, engine, voice, output_dir, on_progress=None):
+    def sample_text(self, engine, voice):
+        """A short sentence, in the voice's language when known, to preview a voice with"""
+        backend = self._engine(engine)
+        language = ""
+        if voice and voice != "default":
+            match = next((v for v in backend.voices() if v["id"] == voice), None)
+            language = (match or {}).get("lang") or ""
+        elif engine == "gtts":
+            language = "en"
+        return SAMPLE_TEXT.get(language.lower().split("-")[0], SAMPLE_TEXT["en"])
+
+    def synthesize(self, text, engine, voice, output_dir, on_progress=None,
+                   cancel_event=None, max_retries=None):
         """Synthesize text into one audio file inside output_dir; returns its path.
 
         on_progress(**info) is called with chunks_done, chunks_total, chars_done and
         notice (set while waiting to retry a failed chunk, else None).
+
+        If `cancel_event` (a threading.Event) is set, JobCancelled is raised before the
+        next chunk, and any wait between retries ends early. `max_retries` overrides
+        the setting (a sample shouldn't wait a minute for a rate limit to clear).
         """
         backend = self._engine(engine)
         report = on_progress or (lambda **info: None)
@@ -196,8 +231,11 @@ class TTSEngine:
         with tempfile.TemporaryDirectory(dir=output_dir, prefix=".parts-") as parts_dir:
             parts = []
             for index, chunk in enumerate(chunks, 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelled()
                 part = Path(parts_dir) / f"part_{index:05d}.{backend.extension}"
-                self._synthesize_chunk(backend, chunk, voice, part, index, total, chars_done, report)
+                self._synthesize_chunk(backend, chunk, voice, part, index, total, chars_done,
+                                       report, cancel_event, max_retries)
                 parts.append(part)
                 chars_done += len(chunk)
                 report(chunks_done=index, chunks_total=total, chars_done=chars_done, notice=None)
@@ -210,23 +248,31 @@ class TTSEngine:
         logger.info("Generated speech: %s", final_path)
         return str(final_path)
 
-    def _synthesize_chunk(self, backend, chunk, voice, part, index, total, chars_done, report):
+    def _synthesize_chunk(self, backend, chunk, voice, part, index, total, chars_done, report,
+                          cancel_event=None, max_retries=None):
         settings = self.settings
+        retries = settings.tts_max_retries if max_retries is None else max_retries
 
-        def on_retry(attempt, delay, error):
+        def attempt():
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelled()
+            backend.synthesize_chunk(chunk, voice, part)
+
+        def on_retry(attempt_number, delay, error):
             report(chunks_done=index - 1, chunks_total=total, chars_done=chars_done,
                    notice=f"{_describe_failure(backend.label, error)} - retrying in "
-                          f"{delay:.0f} s (retry {attempt} of {settings.tts_max_retries})")
+                          f"{delay:.0f} s (retry {attempt_number} of {retries})")
 
         try:
             call_with_backoff(
-                lambda: backend.synthesize_chunk(chunk, voice, part),
+                attempt,
                 retry_on=backend.retry_on,
-                max_retries=settings.tts_max_retries,
+                max_retries=retries,
                 base_seconds=settings.tts_backoff_base_seconds,
                 max_seconds=settings.tts_backoff_max_seconds,
                 on_retry=on_retry,
+                sleep=cancel_event.wait if cancel_event is not None else None,   # a cancel ends the wait
             )
         except backend.retry_on as e:
             raise TTSError(f"{_describe_failure(backend.label, e)}: gave up on part {index} of "
-                           f"{total} after {settings.tts_max_retries} retries ({e})") from e
+                           f"{total} after {retries} retries ({e})") from e
